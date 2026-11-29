@@ -101,6 +101,37 @@ export function shouldGoIdle(opts) {
 }
 
 /**
+ * 攒批的三个出口（issue #77 第 4 条）—— 抽成纯函数，好测也好读。
+ *
+ * | 出口 | 判据 | 治什么 |
+ * |---|---|---|
+ * | 攒够张数 | `pending >= batch` | `wakeBatch: 1` 就是原来的行为（有新图就叫） |
+ * | 排队超时 | 队列里最老那张排了 `maxWaitMs` | 静止画面要 45~90 秒才凑够 3 张，太迟 |
+ * | 本轮第一张 | `sheets <= 1` | 用户点开始就是想"现在看看"，不该被攒批压住 |
+ *
+ * 判据必须是 `>= batch` 而不是 `> 0`：后者会在第 1 张就叫，攒第二、三张的
+ * 时间里模型已经看完一轮了 —— 队列压得住也没用，唤醒次数根本没减少。
+ *
+ * **"第一张直通"只跳攒批、不跳节奏**：调用方后面还有 `nextProactiveAt()` 那道闸，
+ * 直通如果无视它，用户会听到"点开始 → 立刻被念一句 → 8 秒后又是一句"。
+ *
+ * @param {{pending?:number, batch?:number, maxWaitMs?:number, queuedMs?:number, sheets?:number}} o
+ * @returns {{ready:boolean, why:'batch'|'timeout'|'first'|null}}
+ */
+export function batchReady({ pending = 0, batch = 1, maxWaitMs = 0, queuedMs = 0, sheets = 0 } = {}) {
+  const n = Math.max(0, Math.trunc(pending) || 0);
+  if (n <= 0) return { ready: false, why: null };
+  const b = Math.max(1, Math.trunc(batch) || 1);
+  if (n >= b) return { ready: true, why: 'batch' };
+  // 攒批模式下才有"凑不够"这回事；`wakeBatch: 1` 上一行就走了
+  if (Math.trunc(maxWaitMs) > 0 && Math.max(0, Number(queuedMs) || 0) >= Math.trunc(maxWaitMs)) {
+    return { ready: true, why: 'timeout' };
+  }
+  if ((Math.trunc(sheets) || 0) <= 1) return { ready: true, why: 'first' };
+  return { ready: false, why: null };
+}
+
+/**
  * 窗"看起来没了"要连续这么多拍才认（一拍 2 秒）。
  *
  * 心跳本来是 6 秒算过期，用来决定"要不要重开窗"是合适的；但机器睡一觉醒来、
@@ -475,16 +506,29 @@ export function startLoop({
       lastPending = pending;
       const sheetSeq = Number(st.sheets ?? st.stats?.sheets ?? 0);
       /**
-       * **攒够 `wakeBatch` 张才叫。**
+       * **什么时候叫醒**：三个出口取先到（issue #77 第 4 条）。
        *
-       * `wakeBatch: 1` 就是原来的行为（有新图就叫）。> 1 是超省模式：叫一次交一批，
-       * 模型一轮看完，不必为每张图各重过一遍上下文。
+       * | 出口 | 判据 | 治什么 |
+       * |---|---|---|
+       * | 攒够张数 | `pending >= wakeBatch` | `wakeBatch: 1` 就是原来的行为 |
+       * | 排队超时 | 队列里最老那张排了 `batchMaxWaitMs` | 静止画面凑不齐 3 张，45~90 秒才叫一次 |
+       * | 本轮第一张 | `sheetSeq <= 1` | 用户点开始就是想"现在看看"，不该被攒批压住 |
        *
        * 判据必须是 `>= batch` 而不是 `> 0`：后者会在第 1 张就叫，攒第二、三张的
        * 时间里模型已经看完一轮了 —— 队列压得住也没用，唤醒次数根本没减少。
+       *
+       * **"本轮第一张直通"只跳攒批、不跳节奏**（下面 ⑤.1 那道闸照走）：
+       * 直通如果无视 `nextProactiveAt()`，用户会听到"点开始 → 立刻被念一句 → 8 秒后又是一句"。
        */
       const batch = Math.max(1, Math.trunc(tuning?.wakeBatch) || 1);
-      const key = pending >= batch ? (sheetSeq > 0 ? `#${sheetSeq}` : `p${pendingPulse}`) : null;
+      const gate = batchReady({
+        pending,
+        batch,
+        maxWaitMs: Math.max(0, Math.trunc(tuning?.batchMaxWaitMs) || 0),
+        queuedMs: Math.max(0, Number(st.oldestQueuedMs) || 0),
+        sheets: sheetSeq,
+      });
+      const key = gate.ready ? (sheetSeq > 0 ? `#${sheetSeq}` : `p${pendingPulse}`) : null;
       if (!key || key === lastKey) return;
       // ⑤.1 节奏：既不能比 wakeMinGapSec 更密，也不能在上一句还没说完时插嘴。
       //      "上一句说多久，就等多久"——上一句 6 秒，下一次最早在说完之后（+气口），
@@ -515,8 +559,10 @@ export function startLoop({
           + '然后用 `say` **一句话**说清现在是什么场景 —— 用户要的就是"换一次说一次"，别省略。\n'
           + '一句话就行：说清画面里是什么，不要展开成段落，也不要重复上一句。'
           + lastSaidHint()
-        : `[看屏幕] 有新画面了（这一张攒了 ${st.secondsSinceWake ?? '?'} 秒）。\n`
-          + '调 `see_now({action:"peek"})` 拿图看一眼，然后：值得说就用 `say` 说一句，'
+        // 攒批模式下把"这次交几张"说清楚：`peek` 会一次把这几张都给出来（`takeSheets()`）
+        : `[看屏幕] 有新画面了（${pending > 1 ? `这次攒了 ${pending} 张` : `这一张攒了 ${st.secondsSinceWake ?? '?'} 秒`}）。\n`
+          + '调 `see_now({action:"peek"})` 拿图看一眼（攒了几张会一起给你，按时间顺序），然后：'
+          + '值得说就用 `say` 说一句，'
           + '不值得说就什么都别做（沉默是允许的，别为了刷存在感而说话）。'
           + lastSaidHint();
 

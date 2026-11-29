@@ -772,6 +772,8 @@ export function createPipeline(opts = {}) {
     if (o.queueDepth > 0 && sheets.length >= o.queueDepth) sheets.shift();
     const sheet = {
       at: t,
+      // 入队时刻（墙钟）：攒批的"最老那张排了多久"靠它算（issue #77 第 4 条）
+      queuedAt: Date.now(),
       from: batch[0].t,
       to: batch[n - 1].t,
       png,
@@ -845,6 +847,8 @@ export function createPipeline(opts = {}) {
     if (o.queueDepth > 0 && sheets.length >= o.queueDepth) sheets.shift();
     sheets.push({
       at: t,
+      // 入队时刻（墙钟）：攒批的"最老那张排了多久"靠它算（issue #77 第 4 条）
+      queuedAt: Date.now(),
       from: used[0].t,
       to: used[used.length - 1].t,
       png,
@@ -1230,6 +1234,18 @@ export function createPipeline(opts = {}) {
     },
 
     get pending() { return sheets.length; },
+    /**
+     * 队列里**最老那张**排了多久（毫秒）。`0` = 队列空。
+     *
+     * 攒批的第二个出口：静止画面几十秒才出得够 `wakeBatch` 张，只按张数判会
+     * "等到用户已经不想看了才叫"（issue #77 第 4 条）。循环拿它和 `batchMaxWaitMs` 比。
+     */
+    get oldestQueuedMs() {
+      const first = sheets[0];
+      if (!first) return 0;
+      const at = Number(first.queuedAt);
+      return at > 0 ? Math.max(0, Date.now() - at) : 0;
+    },
     get log() { return log; },
     get stats() { return stats; },
     get tiers() { return tiers; },

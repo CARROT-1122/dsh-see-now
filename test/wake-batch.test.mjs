@@ -85,9 +85,12 @@ test('wakeBatch: 1 —— 默认行为不变，一次只给一张', { skip }, as
   }
 });
 
-test('队列上限就是 wakeBatch —— 攒有上限，不会无限堆', { skip }, async () => {
-  // `wakeBatch: 2` 时队列最多压 2 张：再多就该挤掉最老的那张（queueDepth 的语义）。
-  // 这条守的是"攒"不会退化成"无限缓冲"—— 那会把画面越攒越旧，换来的图还是一样的钱。
+test('队列上限是 wakeBatch × 2 —— 攒有上限，但给"叫醒 → peek"留一档余量', { skip }, async () => {
+  // `wakeBatch: 2` 时队列最多压 4 张（issue #77 第 4 条：原来正好等于 2，
+  // 从叫醒到模型真来 peek 那 1~3 秒里还在出新图，会把**等着被取走的那批**挤掉）。
+  // 多出来的一档不是丢，`takeSheets()` 一次只取 `wakeBatch` 张，剩下的留给下一轮。
+  //
+  // 这条同时守住"攒"不会退化成"无限缓冲"—— 那会把画面越攒越旧，换来的图还是一样的钱。
   const runner = createRunner({ ffmpegPath: FFMPEG, wakeBatch: 2 });
   try {
     await runner.start({ src: { kind: 'file', path: makeFixture(), realtime: true }, opts: FAST });
@@ -97,8 +100,24 @@ test('队列上限就是 wakeBatch —— 攒有上限，不会无限堆', { ski
       max = Math.max(max, runner.status().pending);
     }
     assert.ok(max >= 1, '前置条件：6 秒里该攒出至少一张');
-    assert.ok(max <= 2, `队列上限必须是 wakeBatch，实际最多到 ${max} 张`);
+    assert.ok(max <= 4, `队列上限必须是 wakeBatch×2=4，实际最多到 ${max} 张`);
     assert.ok(await waitPending(runner, Math.min(max, 2)), '状态与队列要一致');
+  } finally {
+    runner.stop();
+  }
+});
+
+test('溢出的那批不会被丢：一次只取 wakeBatch 张，剩下的下一轮接着交', { skip }, async () => {
+  const runner = createRunner({ ffmpegPath: FFMPEG, wakeBatch: 2 });
+  try {
+    await runner.start({ src: { kind: 'file', path: makeFixture(), realtime: true }, opts: FAST });
+    assert.ok(await waitPending(runner, 3), `前置条件：该攒到 3 张（队列上限 4），实际 ${runner.status().pending}`);
+    runner.stop();
+    const before = runner.status().pending;
+    const first = runner.peek();
+    assert.equal(first.length, 2, `一次只该给 wakeBatch 张，实际 ${first.length}`);
+    assert.equal(runner.status().pending, before - 2,
+      '取完剩下的应当还在队列里（下一轮接着交），不该被一起清掉');
   } finally {
     runner.stop();
   }

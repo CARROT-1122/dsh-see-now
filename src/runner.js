@@ -680,13 +680,17 @@ export function createRunner({
       // 变化日志是会话级偏好（配置项），不该被单次 watch 的 opts 覆盖
       changeLog,
       /**
-       * **队列能压几张 = 超省模式攒几张**。
+       * **队列能压几张 = 超省模式攒几张 × 2**。
        *
        * 默认 `queueDepth: 1` 是"出新图就挤掉旧的" —— 那是最新一张的语义，
        * 也是 `wakeBatch: 1` 时正确的东西。但超省模式要的是"攒"，压不住就等于没攒：
        * 第 3 张出来时前两张已经被挤掉了，`takeSheets()` 只能拿到一张。
+       *
+       * **×2 是给"叫醒 → peek"那 1~3 秒留的余量**（issue #77 第 4 条）：这期间还在出新图，
+       * 队列深度正好等于 `batch` 的话，新图会把**等着被取走的那批**挤掉。多出来的一档不是丢，
+       * 是留给下一轮 —— `takeSheets()` 一次只取 `batch` 张，剩下的留在队里。
        */
-      queueDepth: Math.max(1, Math.trunc(wakeBatch) || 1),
+      queueDepth: Math.max(1, Math.trunc(wakeBatch) || 1) * 2,
       /**
        * 档位映射：调用方指定优先，否则用设置页里的全局值。
        * `opts.strategy` 单独传了（比如逐帧模式的 `'single'`）就完全不动它。
@@ -1396,6 +1400,8 @@ export function createRunner({
         idleSec: stoppedAt ? Math.round((Date.now() - stoppedAt) / 1000) : 0,
         stats: pipeline?.stats ?? null,
         pending: pipeline?.pending ?? 0,
+        // 队列里最老那张排了多久（毫秒）。攒批的第二个出口要用（issue #77 第 4 条）
+        oldestQueuedMs: pipeline?.oldestQueuedMs ?? 0,
         // 叫醒时预留的那张还在手上没有（`peek` 会先给这张）。
         // `pending: 0` 但这里不为空 **不是**异常：说明叫醒已经发生、图在等人来取。
         reserved: reserved ? {

@@ -70,6 +70,17 @@ export const TUNING_DEFAULTS = Object.freeze({
    */
   wakeBatch: 1,
   /**
+   * **攒批的第二个出口**（issue #77 第 4 条）：队列里最老那张排了这么久就交，不用等凑够张数。
+   * `0` = 关掉，只按 `wakeBatch` 张数判。
+   *
+   * 为什么需要它：静止画面（看文档、看代码）要 45~90 秒才够 3 张 —— 用户点开始是想
+   * "现在就看看"，等一分半才听到第一句，攒批省下的那点钱完全不值。
+   *
+   * 15 秒是**折中**：比 `wakeMinGapSec`（8 秒）宽一档，静止屏幕上通常能攒到 1~2 张；
+   * 又远小于"凑够 3 张"的 45~90 秒。调小等于逼近 `wakeBatch=1` 的频率，调大就把人晾着。
+   */
+  batchMaxWaitMs: 15_000,
+  /**
    * 会话里涨到多少张图就动手省（`imageTrigger`）。**0 = 关掉这个功能**。
    *
    * 为什么不直接"一到留底数就省"：留 100 张时，第 101 张进来省 1 张、第 102 张再省 1 张 ——
@@ -347,6 +358,15 @@ export function readTuning({ env = process.env, readFile = readFileSync } = {}) 
     warnings.push('wakeBatch 必须是 1–4 的整数（攒够几张图才交），已用默认 1');
   }
 
+  /**
+   * 攒批的第二个出口（issue #77 第 4 条）：0 = 关；上限 120 秒（再长就等于没有这个出口）。
+   * `wakeBatch: 1` 时它天然不起作用 —— 一张就叫，没有"攒"这回事。
+   */
+  const batchMaxWaitMs = clampInt(raw.batchMaxWaitMs, 0, 120_000, TUNING_DEFAULTS.batchMaxWaitMs);
+  if (raw.batchMaxWaitMs !== undefined && Number(raw.batchMaxWaitMs) !== batchMaxWaitMs) {
+    warnings.push('batchMaxWaitMs 必须是 0–120000 的整数（毫秒，0 = 关），已用默认 15000');
+  }
+
   // 触发线：0 = 关掉；留底：0 = 全省（只留触发线之后新来的）
   let imageTrigger = clampInt(raw.imageTrigger, 0, 2000, TUNING_DEFAULTS.imageTrigger);
   if (raw.imageTrigger !== undefined && Number(raw.imageTrigger) !== imageTrigger) {
@@ -495,6 +515,7 @@ export function readTuning({ env = process.env, readFile = readFileSync } = {}) 
     maxAutonomousWakes,
     idleStopMin,
     wakeBatch,
+    batchMaxWaitMs,
     imageTrigger,
     imageKeep,
     idleStopMs: idleStopMin * 60 * 1000,
@@ -519,7 +540,8 @@ export function readTuning({ env = process.env, readFile = readFileSync } = {}) 
 /** 面板能改的顶层键。`idleStopMs` 是派生的，不在这里 —— 传进来会被拒。 */
 export const WRITABLE_KEYS = Object.freeze([
   'enabled',
-  'maxAutonomousWakes', 'idleStopMin', 'wakeBatch', 'imageTrigger', 'imageKeep', 'tierStyle', 'tierMap',
+  'maxAutonomousWakes', 'idleStopMin', 'wakeBatch', 'batchMaxWaitMs',
+  'imageTrigger', 'imageKeep', 'tierStyle', 'tierMap',
   'tierMode', 'tierCurve', 'tierThresholds',
   'defaultPace', 'speechPacing', 'scoreNormalize', 'maxCrop', 'listen',
 ]);
