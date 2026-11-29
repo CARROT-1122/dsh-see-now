@@ -209,9 +209,9 @@ node scripts/install-dev.mjs      # 拷进本机 DSH 的 desktop profile
 
 | 平台 | 屏幕引擎 | 要额外做的 |
 |---|---|---|
-| Windows | `ddagrab`，不行退 `gdigrab`（自动探测） | 无 |
-| macOS | `avfoundation` | 系统设置 → 隐私与安全性 → **屏幕录制**，勾上跑 DSH 的 App |
-| Linux | **`portal`**：xdg-desktop-portal ScreenCast → PipeWire → gst | `python-gobject` + `gstreamer` + `gst-plugin-pipewire`；首次弹一次选屏框（之后用 restore_token） |
+| Windows | `ddagrab`，不行退 `gdigrab`（自动探测） | **ffmpeg**（引擎就在 ffmpeg 里，没有第二条路） |
+| macOS | `avfoundation` | **ffmpeg** + 系统设置 → 隐私与安全性 → **屏幕录制**，勾上跑 DSH 的 App |
+| Linux | **`portal`**：xdg-desktop-portal ScreenCast → PipeWire → gst | `python-gobject` + `gstreamer` + `gst-plugin-pipewire`；首次弹一次选屏框（之后用 restore_token）。**这条链不用 ffmpeg** |
 
 > **「看屏幕」和「悬浮窗」是两件事**，上表说的是采集引擎。悬浮窗（Tk）在 0.1.4 之前
 > 在 macOS/Linux 上**必崩**（`ctypes.windll`，issue #40），现在能起来了：Windows 专有的
@@ -233,8 +233,11 @@ node scripts/install-dev.mjs      # 拷进本机 DSH 的 desktop profile
   `pythonw.exe`**，说明 stderr 被 GUI 子系统吞了 —— 改用 `python.exe` 复现一次就能看到
   Traceback。
 
-ffmpeg 不用进 PATH：插件会按 `DSH_FFMPEG_PATH` / `FFMPEG_PATH` / `DSH_FFMPEG_DIR` /
-`~/.dsh/tools/ffmpeg/bin` / `~/.dsh/bin` 的顺序自己找（DSH 桌面版把 ffmpeg 装在第四个位置）。
+**ffmpeg 是屏幕采集的硬依赖**（Windows / macOS；Linux 的 Wayland 走 portal 那条链不用它，
+但 `source:"file"` / `"rtmp"` 仍然要）。它不用进 PATH：插件会按 `DSH_FFMPEG_PATH` /
+`FFMPEG_PATH` / `DSH_FFMPEG_DIR` / `~/.dsh/tools/ffmpeg/bin` / `~/.dsh/bin` 的顺序自己找
+（DSH 桌面版把 ffmpeg 装在第四个位置）。一个都没命中时，`status` 的 `lastError` 会把
+**找过的绝对路径**和平台对应的装法一起写出来 —— 不再只有一句 `spawn ffmpeg ENOENT`（issue #79）。
 
 ##### Linux 怎么抓
 
@@ -256,7 +259,7 @@ portal 握手（一次授权，restore_token 存 ~/.dsh/see-now/portal-token.jso
 | `pipewiresrc` | `gst-plugin-pipewire` | `gstreamer1.0-pipewire` | 同上 |
 | **PySide6**（只用于指示框） | `pyside6` 或 venv | 没有发行版包 → venv + `DSH_SEE_PYTHON` | **采集照旧**，只是没有光晕和顶部状态条（`SEE_NOW_INDICATOR=0` 等价） |
 | tkinter + Pillow + mss + numpy（只用于悬浮窗，上游 `window.py`） | `tk` `python-pillow` `python-mss` `python-numpy` | `python3-tk` `python3-pil` `python3-mss` `python3-numpy` | **采集照旧**，窗打不开；Wayland 下建议设置里选 `frost`/`solid`（这两档不抓屏） |
-| ffmpeg（只用于 `source:"file"` / `"rtmp"`） | `ffmpeg` | `ffmpeg` | 屏幕采集不受影响 |
+| ffmpeg（**这条 Wayland 链不用它**；只有 `source:"file"` / `"rtmp"` 要） | `ffmpeg` | `ffmpeg` | Wayland 走 portal 时**屏幕采集不受影响**；Windows / macOS 见上一节 —— 那两个平台的屏幕引擎就是 ffmpeg |
 
 PySide6 装进 venv 之后，用 `DSH_SEE_PYTHON=~/.venvs/pyside/bin/python` 指给**指示框**；Qt 的 xcb 插件
 还需要 `libxcb-cursor0`（Ubuntu 上不装会 `Could not load the Qt platform plugin "xcb"`）。
@@ -538,6 +541,8 @@ see_now({ scene: true, say: "好，接下来每换一个画面我就说一句" }
 | `maxAutonomousWakes` | 8 | 连续这么多次自动叫醒都没人理 → 收工。**悬浮窗开着时，这条就是实际的最长陪看时长**（normal 15 秒一次 ≈ 2 分钟）。1–200 |
 | `idleStopMin` | 3 | 没开悬浮窗时，用户这么久没说话 → 收工。`0` = 关掉这条 |
 | `defaultPace` | `normal` | 新会话/重开采集时的默认节奏：`calm` / `normal` / `dense` / `game-economic`。调用里显式传 `pace` 仍然优先 |
+| `wakeBatch` | 1 | 攒够几张图才叫醒一次（1–4）。> 1 是超省模式：一轮看好几张，省的是"每轮把整个上下文重过一遍"那笔。`peek` 会一次把攒的都给你 |
+| `batchMaxWaitMs` | 15000 | 攒批的**第二个出口**：队列里最老那张排了这么久就交，不等凑够张数（静止画面凑 3 张要 45~90 秒）。`0` = 关掉，只按张数判。就算开着，**本轮第一张也直通**：用户点开始就是想"现在看看" |
 | `fps` | 12 | 采集**与打分共用**的帧率。采集侧定时抽帧、`pipeline` 算"秒 ↔ 帧"都用它，两个数不一致会让积分阈值和密度窗整体偏 |
 | `timeNormalizeFrames` | `true` | 把三处**按帧**的内部窗口（`smoothFrames` 6 / `BAR_WINDOW` 24 / `cutBgWindow` 6）按 `帧数/12×fps` 折算成等效帧数，保住秒数。`fps: 12` 时折算系数正好 1，行为逐位不变；关掉 = 0.1.x 老口径 |
 | `speechPacing` | `true` | 按上一句的估计时长排下一轮（中文约 5 字/秒）。`"guard"` = 只在长句时推迟、不比旧节奏密；`false` = 退回固定间隔 |

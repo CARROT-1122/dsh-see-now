@@ -78,6 +78,8 @@
 
 import { spawn } from 'node:child_process';
 
+import { missingFfmpegHint } from './binaries.js';
+
 /** macOS 上屏幕设备的默认名字。`-list_devices` 里它永远是英文，相机才是本地化的。 */
 export const DEFAULT_SCREEN_DEVICE = 'Capture screen 0';
 
@@ -119,7 +121,7 @@ export function captureErrorInfo(error, stage = 'exit') {
 
 /** 分类 → 一句能照做的话。只给用户/模型看的，不参与判断。 */
 export const CAPTURE_HINTS = Object.freeze({
-  'dependency-missing': '没找到 ffmpeg：装一个，或用 DSH_FFMPEG_PATH 指到绝对路径。',
+  'dependency-missing': '没找到 ffmpeg：屏幕采集只能靠它。装一个，或用 DSH_FFMPEG_PATH 指到可执行文件的绝对路径（要查"找过哪些路径"，看 status 里的 lastError）。',
   'invalid-input': '参数不合法：region 必须是物理像素整数、宽高为正。',
   'permission-denied': SCREEN_PERMISSION_HINT,
   'device-unavailable': '设备名不对或没插上：换成可用的设备，或不传 device 用默认屏幕。',
@@ -337,7 +339,18 @@ export function captureArgs({
       onStderr?.(String(d));
     });
     child.on('error', (e) => {
-      // 常见于 ffmpeg 不在 PATH（ENOENT）—— 分类后上层能直接给出"装/指路径"的提示
+      /**
+       * 常见于 ffmpeg 不在 PATH（ENOENT）。**这里必须把"找过哪、放哪"说全**（issue #79）：
+       * 报告人看到的只有一句"找不到 ffmpeg.exe"，而 README 里那行"缺 ffmpeg 不影响采集"
+       * 只适用于 Linux 的 Wayland portal 链，于是他没法判断是文档错了还是装错了。
+       * 分类照旧走 captureErrorInfo（判据看 code=ENOENT），只是 message 更具体。
+       */
+      if (e?.code === 'ENOENT') {
+        e.errorInfo = captureErrorInfo(e, 'spawn');
+        e.message = `${e.message}\n  ↳ ${missingFfmpegHint()}`;
+        reject(e);
+        return;
+      }
       e.errorInfo = captureErrorInfo(e, 'spawn');
       reject(e);
     });
