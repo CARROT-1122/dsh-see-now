@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.3.0] - 2026-12-03
+
+### Added — `source: "rtmp"`：看 OBS 里**指定的那个场景**，哪怕主节目已经切走（#81，emibotz）
+
+OBS 的 Branch Output 滤镜可以把**一个场景或来源**单独推一路出去。现在 See Now 能直接听这路：
+
+```
+see_now({action:"start", source:"rtmp"})     // 默认 rtmp://127.0.0.1:19350/live/see-now
+```
+
+- **只绑 `127.0.0.1`**，端口 1024–65535 可传；`/live/see-now` 是约定地址、**不是认证** ——
+  同机进程仍能连进来（文档里写明了，别把端口转发出去）；
+- 只解**第一路视频**（`-map 0:v:0`）、不启动音频转写（`listen.enabled=false`、
+  `reason:"rtmp-video-only"`），既有虚拟摄像头 `source:"obs"` 不变；
+- RTMP 不加 `-fflags nobuffer` —— 它会把首包 probe 掉，实测开头几帧黑；改给
+  `-analyzeduration 500000` + `-probesize 32768`；
+- 已有采集在跑时换来源/端口 → `blocked: "rtmp-source-active"`，**不偷偷切换**；
+- 断流 → `rtmp-disconnected`、端口被占 → `rtmp-failed`，**都不回退整屏采集**
+  （否则就成了"以为是那个场景，其实看的是桌面"）；
+- schema 里 `port` 只写 `type:"integer"`，不用 `minimum/maximum` —— DSH Desktop 的
+  author schema 不认这两个键，写了整个工具注册不了。
+
+### Fixed — 找不到 ffmpeg 时把「找过哪、该放哪」说全（#79）
+
+原来只有一句"找不到 ffmpeg.exe"，而 README 里"缺 ffmpeg 不影响采集"那句只适用于
+Linux 的 Wayland portal 链 —— 报告人没法判断是文档错了还是装错了。
+
+### Added — 攒批的两个出口（#77 第 4 条）
+
+`pending >= wakeBatch` **或** 最老那张等了 `batchMaxWaitMs`（默认 15000ms，0 = 关）；
+队列深度 `wakeBatch × 2`，溢出的留给下一轮；本轮第一张直通攒批（但**不跳**节奏闸）。
+
 ## [0.2.9] - 2026-11-25
 
 ### Fixed — 麦克风：模型目录不再写死，启动失败也看得见了（跟着 watch-together 0.3.7）
