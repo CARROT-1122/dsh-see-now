@@ -560,7 +560,22 @@ export function createRunner({
     indicatorStopTimer.unref?.();
   }
 
+  function rtmpSourceConflict(src) {
+    return (source?.kind === 'rtmp' || src.kind === 'rtmp')
+      && (source?.kind !== src.kind || source?.url !== src.url);
+  }
+
+  let rtmpExit = null;
+  function rtmpState() {
+    if (lastSource?.kind !== 'rtmp') return null;
+    return running ? (frames > 0 ? 'receiving' : 'waiting') : (rtmpExit ?? 'stopped');
+  }
+
   function teardown(why) {
+    if (source?.kind === 'rtmp') {
+      rtmpExit = why === 'ffmpeg-error' || why === 'ffmpeg-exit'
+        ? (frames > 0 ? 'disconnected' : 'failed') : 'stopped';
+    }
     if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
     // 采集停了，屏幕上的"有人在看"也该跟着灭
     stopIndicatorSoon();
@@ -620,7 +635,10 @@ export function createRunner({
      * 于是它继续 peek，而 peek 也已经被拦住了 —— 用户看到的是"它说在看，但什么都没给"。
      */
     if (!screenEnabled) return { blocked: 'disabled-by-user', source: null };
-    if (running && !restart && !reuse) return { already: true, source };
+    if (running && !restart && !reuse) {
+      if (rtmpSourceConflict(src)) return { blocked: 'rtmp-source-active', source };
+      return { already: true, source };
+    }
     // 走到这里就是"明确要开始看"（watch 的自动重启已经在前面被硬闸挡住了）。
     hungUp = false;
     endedSource = null;
@@ -838,7 +856,7 @@ export function createRunner({
     run.done.then((r) => {
       if (run === thisRun) {
         // **文件正常放完（`ended`）不是错误** —— 别写进 lastError，status 里会显示成故障
-        if (!r?.ended) {
+        if (!r?.ended && !(s.kind === 'rtmp' && frames > 0)) {
           lastError ??= `${portal ? 'portal' : 'ffmpeg'} 退出（${r.frames} 帧 / ${Math.round(r.ms / 1000)}s）`;
         }
         // 文件源放完 = 这一次看完了。记下来，别让下一条 watch 又从头放一遍。
@@ -846,8 +864,9 @@ export function createRunner({
         teardown('ffmpeg-exit');
       }
     }).catch((e) => {
-      lastError = `${portal ? 'portal' : 'ffmpeg'}: ${e?.message ?? e}`;
-      if (run === thisRun) teardown('ffmpeg-error');
+      if (run !== thisRun) return;
+      lastError = s.kind === 'rtmp' && frames > 0 ? null : `${portal ? 'portal' : 'ffmpeg'}: ${e?.message ?? e}`;
+      teardown('ffmpeg-error');
     });
     log(`开始看 ${s.kind}${engine && engine !== 'auto' ? `/${engine}` : ''} @${w}×${h}${s.region ? ` region=${s.region.x},${s.region.y},${s.region.w},${s.region.h}` : ''}`);
     /**
@@ -855,9 +874,11 @@ export function createRunner({
      * 挡在前面会让"开始看"从 0.4 秒变成一个明显能感觉到的卡顿。
      * 起不来只是没字幕 —— 记一条日志，看画面照旧。
      */
-    listener.start()
-      .then((r) => { if (!r.ok) log(`听声音没开：${r.reason}`); })
-      .catch((e) => log(`听声音没开：${e?.message ?? e}`));
+    if (s.kind !== 'rtmp') {
+      listener.start()
+        .then((r) => { if (!r.ok) log(`听声音没开：${r.reason}`); })
+        .catch((e) => log(`听声音没开：${e?.message ?? e}`));
+    }
     // macOS 没给屏幕录制权限时，采集本身是"成功"的，只是画面全黑 ——
     // 探针已经试出来了，这里把它带回去，让模型（和用户）知道该去系统设置，而不是以为插件坏了。
     const warning = s.kind === 'screen' ? screenEngineWarning() : null;
@@ -1065,6 +1086,9 @@ export function createRunner({
        * 所以：只有**显式传了来源**（用户明确说要看什么）才允许清闸重开。
        */
       const explicitSrc = Boolean(reqSrc && reqSrc.kind);
+      if (screenEnabled && !explicitSrc && !running && rtmpState()) {
+        return { ok: false, reason: `rtmp-${rtmpState()}`, error: lastError, waited: 0 };
+      }
 
       /**
        * region 落到"这次要抓的那个源"上。
@@ -1075,7 +1099,7 @@ export function createRunner({
       let src = reqSrc;
       if (region !== undefined) {
         const prevKind = (source ?? lastSource)?.kind ?? 'screen';
-        if (src === null && prevKind === 'file') {
+        if (src === null && (prevKind === 'file' || prevKind === 'rtmp')) {
           // 放着，让下面按文件继续；region 被忽略，调用方（index.js）会说明
         } else if (src === null || src.kind === 'screen') {
           src = { ...(src ?? { kind: 'screen' }) };
@@ -1127,6 +1151,9 @@ export function createRunner({
       }
       if (explicitSrc) { hungUp = false; endedSource = null; }
 
+      if (running && explicitSrc && rtmpSourceConflict(src)) {
+        return { ok: false, reason: 'rtmp-source-active', waited: 0 };
+      }
       if (busy) return { ok: false, reason: 'busy', waited: 0 };
       busy = true;
       const t0 = Date.now();
@@ -1167,7 +1194,7 @@ export function createRunner({
             quality: q,
             reuse: true,
           });
-        } else if (!pipeline || stopped || switching || modeChanged || regionChanged) {
+        } else if (!pipeline || stopped || (source?.kind !== 'rtmp' && (switching || modeChanged || regionChanged))) {
           if (pipeline) {
             teardown(stopped ? '采集已停，重开'
               : switching ? `换清晰度 ${quality} → ${q}`
@@ -1307,7 +1334,9 @@ export function createRunner({
         }
         return {
           ok: false,
-          reason: signal?.aborted ? 'cancelled' : (frames ? 'no-change' : 'capture-stopped'),
+          reason: signal?.aborted ? 'cancelled'
+            : (rtmpState() && rtmpState() !== 'receiving') ? `rtmp-${rtmpState()}`
+              : (frames ? 'no-change' : 'capture-stopped'),
           waited: (Date.now() - t0) / 1000,
           error: lastError,
         };
@@ -1383,6 +1412,7 @@ export function createRunner({
         running,
         source,
         lastSource,
+        rtmpState: rtmpState(),
         hungUp,
         /**
          * 用户关掉了「屏幕读取总开关」没有（issue #77）。
@@ -1430,7 +1460,9 @@ export function createRunner({
         notePending: Boolean(pendingNote),
         // 听声音的状态。"它好像没听见台词"时第一个要看的就是它：
         // enabled=false 的 reason 会直接说是缺服务、缺 Python、还是抓不到回环设备
-        listen: listener.state(),
+        listen: source?.kind === 'rtmp'
+          ? { ...listener.state(), enabled: false, reason: 'rtmp-video-only' }
+          : listener.state(),
       };
     },
   };

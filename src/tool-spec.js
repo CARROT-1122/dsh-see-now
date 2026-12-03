@@ -128,9 +128,11 @@ export function seeNowToolSpec() {
       },
       source: {
         type: 'string',
-        description: 'Where to capture from: "screen" (whole desktop, default), "obs" (OBS virtual camera), '
-          + '"camera" (first webcam); only matters on the first call of a session. '
-          + '"file" + path replays a local video instead of a live source (debugging).',
+        description: 'Capture: screen (default), obs (virtual camera), camera, file + path, or rtmp (local OBS push).',
+      },
+      port: {
+        type: 'integer',
+        description: 'RTMP loopback port: 1024–65535 (default 19350).',
       },
       path: {
         type: 'string',
