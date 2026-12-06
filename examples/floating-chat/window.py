@@ -248,6 +248,24 @@ def write_config(patch: dict, drop=()) -> None:
         pass
 
 
+def danmaku_late_ms() -> int:
+    """弹幕的"迟到丢弃"阈值（毫秒）：`at` 比现在早这么多就不飘。`0` = 不按时间丢。
+
+    默认 5000 —— 屏幕上的弹幕只该飘"刚发生的"。**外部写入方通常是"算好了再写"**
+    （see-now issue #82：倒计时、进度播报），5 秒很紧。`~/.dsh/watch-window.json` 里写
+    `{"danmakuLateMs": 15000}` 就能放宽；写 `0` 表示只要窗开着就一直飘。
+
+    每次调用都重读配置：这个文件本来就要被设置页频繁改写，缓存反而会让人"改了没生效"。
+    """
+    try:
+        v = read_config().get("danmakuLateMs")
+        if v is None:
+            return 5000
+        return max(0, int(v))
+    except Exception:
+        return 5000
+
+
 def capturable() -> bool:
     """录屏 / 截图能不能拍到窗口。
 
@@ -1709,17 +1727,21 @@ class LiveGlass:
         """把**本轮新增**的消息推进弹幕队列。用户自己说的话不飘。
 
         `messages` 给了就只推这几条（协议路径用）；没给才用 `feed.poll()` 的
-        增量 `recent`。meta 和超过 5 秒的迟到历史都跳过，避免回放/状态行刷屏。
+        增量 `recent`。meta 和"迟到"的历史都跳过，避免回放/状态行刷屏。
+
+        迟到阈值可配（`danmakuLateMs`，默认 5000ms，`0` = 不限）—— 外部脚本
+        "算好了再写"时 5 秒很紧，见 see-now issue #82 第 3 条。
         """
         if self._danmaku is None:
             return
         now_ms = int(time.time() * 1000)
+        late_ms = danmaku_late_ms()
         for msg in (messages if messages is not None else getattr(self.feed, "recent", ())):
             role = msg.get("role") or "assistant"
             if role == "meta":
                 continue
             at = msg.get("at")
-            if isinstance(at, (int, float)) and at > 0 and now_ms - at > 5000:
+            if late_ms > 0 and isinstance(at, (int, float)) and at > 0 and now_ms - at > late_ms:
                 continue
             text = msg.get("text") or ""
             if text:

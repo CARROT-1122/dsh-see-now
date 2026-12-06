@@ -322,6 +322,33 @@ setInterval(() => {
 
 ---
 
+## 让别的程序往窗里说话（外部写入）
+
+悬浮窗是一条**文件流**（`chat.jsonl`），不是 HTTP 服务 —— 任何脚本都能一句话推上来，
+**不占会话轮次、不经过模型**：
+
+```bash
+npx dsh-see-window --say "T-5 · 倒计时脚本" --src ticker
+npx dsh-see-window --say "…" --json     # 机器可读：delivered / alive / hidden / file
+```
+
+或者自己追加一行（窗口 250ms 内就会冒泡）：
+
+```jsonc
+{"role":"assistant","text":"T-5","at":1796394930235,"src":"ticker"}
+```
+
+字段、去重键、迟到规则、`role:"user"` 的副作用、送达语义 —— 全写在
+**[docs/chat-stream.md](./docs/chat-stream.md)** 里（issue #82 的主诉求：把它写成契约，
+而不是让人读源码猜）。要点：
+
+- `role` / `text` / `at`（毫秒）/ `src`（来源标记，不渲染只透传）四个字段；
+- 去重键是 `(role, text, at)`；`src` 不参与；
+- 迟到只影响**弹幕**（默认 5 秒，`~/.dsh/watch-window.json` 的 `danmakuLateMs` 可改），不影响气泡；
+- 外部写入**只写文字、不发声**；`role:"user"` 等于"替用户说话"（会叫醒模型），别乱用。
+
+---
+
 ## 声音
 
 核心**不内置任何 TTS 引擎**，只 dynamic import 一个你指定的模块。配好之后，

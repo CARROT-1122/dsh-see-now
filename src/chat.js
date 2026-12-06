@@ -30,13 +30,27 @@ export function chatFile(env = process.env) {
   return join(chatDir(env), 'chat.jsonl');
 }
 
-/** 追加一条。`role` 只有两种：`assistant`（模型说的）和 `user`（用户打的/说的）。 */
-export function appendChat(role, text, env = process.env) {
+/**
+ * 追加一条。`role` 只有两种：`assistant`（模型说的）和 `user`（用户打的/说的）。
+ *
+ * `extra.src` 是**给外部写入方的来源标记**（issue #82）：第三方进程 / 脚本往这条流里
+ * 写话时带上 `src`（如 `"cli"` / `"ticker"`），窗口侧原样透传、不渲染 —— 事后能分清
+ * "这句是模型说的"还是"那个脚本写的"。只有 `src` 允许从外面进，`role`/`text`/`at`
+ * 是本函数自己写的，不接受覆盖。
+ *
+ * @param {'assistant'|'user'|'meta'} role
+ * @param {string} text
+ * @param {object} [env]
+ * @param {{src?:string}} [extra]
+ */
+export function appendChat(role, text, env = process.env, extra = {}) {
   const t = String(text ?? '').trim();
   if (!t) return null;
   const file = chatFile(env);
   mkdirSync(chatDir(env), { recursive: true });
   const entry = { role, text: t, at: Date.now() };
+  const src = String(extra?.src ?? '').trim().slice(0, 40);
+  if (src) entry.src = src;
   appendFileSync(file, `${JSON.stringify(entry)}\n`, 'utf8');
   return entry;
 }
@@ -53,12 +67,12 @@ export function appendChat(role, text, env = process.env) {
  *
  * @param {'assistant'|'meta'} role
  * @param {string} text
- * @param {{speak?:boolean, env?:object}} [o]
+ * @param {{speak?:boolean, env?:object, src?:string}} [o]
  */
-export function appendSpoken(role, text, { speak = true, env = process.env } = {}) {
+export function appendSpoken(role, text, { speak = true, env = process.env, src = null } = {}) {
   const clean = String(text ?? '').trim();
   if (!clean) return null;
-  const entry = appendChat(role, clean, env);
+  const entry = appendChat(role, clean, env, { src });
   // 只有"说给用户的话"才记：`meta`（诊断行）不该被当成"你上一句说过什么"
   if (role === 'assistant') lastSaid = { text: clean, at: Date.now() };
   // `origin: 'chat'` 告诉展示层"这条已经在流里了，别再写第二遍"

@@ -437,7 +437,22 @@ function sheetText(sheet, { waited = 0, partial = false, userText = null, say = 
       + '你现在只要做一件事 —— 值得说就用 `say` 说一句，不值得说就别出声。'
       + '用户关掉悬浮窗我就停。'
     : '';
-  return `${head}\n${lines.join('\n')}${linesText(sheet)}${changeText(sheet.changes)}${ask}${lastSaidNote()}${loopNote}\n（${whyText}；想看下一段就再调一次 \`see_now({action:"watch"})\`。）${replyReminder({ answered: Boolean(say) })}`;
+  /**
+   * 格子太小时**必须自己说出来**（issue #82 第 4 条）。
+   *
+   * 实测：原屏 2520 宽、2 帧拼图时一格只有 399×225，正文小字糊成一团；返回值只报了"2 档"，
+   * 模型于是照着看、然后猜。这不是渲染问题，是分辨率不够 —— 唯一解是换档重取。
+   * 480 是经验线：480 宽的中文正文勉强能认，小于它就别指望读字。
+   */
+  const smallest = frames.reduce((w, _f, i) => {
+    const c = sheet.cells?.[i];
+    return c ? Math.min(w, c.pw) : w;
+  }, Infinity);
+  const smallNote = Number.isFinite(smallest) && smallest < 480
+    ? `\n⚠ 一格只有 ${smallest}px 宽：**小字读不清（分辨率不够，不是没渲染）**。`
+      + '别从这张图上抄正文；要读字请用 `quality:"high"` 再取一次。'
+    : '';
+  return `${head}\n${lines.join('\n')}${linesText(sheet)}${changeText(sheet.changes)}${smallNote}${ask}${lastSaidNote()}${loopNote}\n（${whyText}；想看下一段就再调一次 \`see_now({action:"watch"})\`。）${replyReminder({ answered: Boolean(say) })}`;
 }
 
 /**
@@ -1120,6 +1135,40 @@ async function registerAll(ctx) {
     return { ...value, text: text ? `${note}\n\n${text}` : note };
   };
 
+  /**
+   * `say` 到底有没有送达（issue #82 第 2 条）。
+   *
+   * **送达 = 窗在跑且没被藏起来**。两个判据分开说，因为修法不同：
+   *   - 窗没在跑 ⇒ 这句话只进了 `chat.jsonl`，屏幕上什么都没有（下次开窗才看得到）；
+   *   - 窗藏着 ⇒ 字看不见，但**声音照常**（`appendSpoken` 的发声不看窗口状态）。
+   *
+   * `watch` 那条路自己有两段更细的提示（`windowOpen === false` / `invisible`），这里跳过它，
+   * 免得同一件事说两遍。
+   *
+   * @returns {{note:string, meta:object}|null} 没有 `say` 或走 watch 时返回 null
+   */
+  const sayReceipt = (said, action) => {
+    if (!said || !String(said).trim()) return null;
+    if (String(action ?? 'watch').toLowerCase() === 'watch') return null;
+    let alive = false;
+    let hidden = false;
+    try { alive = windowAlive(); } catch { alive = false; }
+    if (!alive) {
+      return {
+        note: '（`say` 写进了 chat.jsonl，但**悬浮窗没在跑** —— 用户此刻屏幕上什么都没有。）',
+        meta: { sayDelivered: false, windowOpen: false },
+      };
+    }
+    try { hidden = windowHidden(); } catch { hidden = false; }
+    if (hidden) {
+      return {
+        note: '（`say` 写进去了、声音也照常，但**窗是藏着的** —— 用户看不见字。）',
+        meta: { sayDelivered: false, windowHidden: true },
+      };
+    }
+    return { note: '', meta: { sayDelivered: true } };
+  };
+
   const toolObj = {
     ...seeNowToolSpec(),
     async execute(args = {}, run = {}) {
@@ -1136,11 +1185,26 @@ async function registerAll(ctx) {
       // 第二个参数是宿主的 `ToolRunContext`：`signal` 是"这一轮被取消了"的唯一通知。
       // 它只交给**阻塞等待**（watch）；常驻循环不挂它，理由见 ensureLoop。
       const out = await toolObj.route(args, run);
+      /**
+       * **`say` 的送达回执**（issue #82 第 2 条）。
+       *
+       * 窗没开 / 藏着的时候，`say` 以前照样返回成功，调用方只能从下一次 `watch` 的附注里
+       * 才知道"用户其实没看见"。`watch` 那两条提示更细，这里只补它没覆盖到的 action
+       * （`peek` / `start` / `status` 带 `say` 的情况）。
+       */
+      const rc = sayReceipt(args.say, args.action);
+      const withSay = rc && out && typeof out.text === 'string'
+        ? {
+          ...out,
+          text: rc.note ? `${out.text}\n\n${rc.note}` : out.text,
+          meta: { ...(out.meta || {}), ...rc.meta },
+        }
+        : out;
       // 切模式那句话只带一次：模型要立刻知道"从现在起一张图一个画面"，
       // 但下一轮还念一遍就变成噪音了。
-      const noted = pendingModeNote && out && typeof out.text === 'string'
-        ? { ...out, text: `${pendingModeNote}\n\n${out.text}` }
-        : out;
+      const noted = pendingModeNote && withSay && typeof withSay.text === 'string'
+        ? { ...withSay, text: `${pendingModeNote}\n\n${withSay.text}` }
+        : withSay;
       pendingModeNote = '';
       return toLosslessJson(withPendingNote(noted));
     },
@@ -1162,7 +1226,9 @@ async function registerAll(ctx) {
       // （实测：peek 回了话，下一轮还在念"你还没回"）。放在这里所有 action 都覆盖到。
       const said = args.say ? String(args.say).trim().slice(0, 800) : null;
       if (said) {
-        try { appendSpoken('assistant', said); } catch { /* 写不进不影响看屏幕 */ }
+        // `src` 只用于事后分责（窗口侧原样透传、不渲染）：模型自己说的标 `model`，
+        // 外部脚本写的标 `cli` / 别的名字（issue #82 第 2 条）
+        try { appendSpoken('assistant', said, { src: 'model' }); } catch { /* 写不进不影响看屏幕 */ }
         clearInterjected();
       }
 
@@ -1520,11 +1586,19 @@ async function registerAll(ctx) {
          * "第一次 `start` 就报错，`watch`/`peek` 却正常"（issue #60）。
          * `stop` 一直是 `{ok:true}`，只有这里漏了，所以按白名单挑字段。
          */
+        /**
+         * issue #82 第 1 条：`start` 只起采集，**窗要 `watch` 才开**。
+         * 中间那段时间采集在跑、窗不在，写进 chat.jsonl 的话没人看得见 ——
+         * 这句话必须进返回值（只写文档的话模型不会去读）。
+         */
+        const noWindowNote = windowAlive()
+          ? ''
+          : '\n（窗还没开：`start` 只起采集，**开窗要 `watch`**。这期间 `say` 没有人看得见。）';
         return {
           text: r.source.kind === 'rtmp'
             ? `本机 RTMP：${r.source.url}（${runner.status().rtmpState === 'receiving' ? '正在接收视频' : '等待 OBS 推流'}）。`
             : r.already ? '已经在看了。'
-            : `开始看 ${r.source.kind}（引擎 ${r.engine}）${r.warning ? `。⚠️ ${r.warning}` : '。'}`,
+            : `开始看 ${r.source.kind}（引擎 ${r.engine}）${r.warning ? `。⚠️ ${r.warning}` : '。'}${noWindowNote}`,
           meta: {
             ok: true,
             already: Boolean(r.already),

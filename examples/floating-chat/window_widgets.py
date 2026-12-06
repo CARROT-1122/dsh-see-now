@@ -87,15 +87,20 @@ class ChatFeed:
             return None
         text = raw.get("text")
         role = raw.get("role") or ("meta" if raw.get("type") == "meta" else "assistant")
+        # `src`：写这条消息的**来源标记**（`model` / `cli` / 第三方脚本名，见 see-now issue #82）。
+        # 窗口不渲染它 —— 只原样带在消息里，事后再看 chat.jsonl 时能分清谁说的。
+        # 不参与去重键（`role,text,at` 才是身份）：同一个写入方重发同一条不该变成两遍。
+        src = raw.get("src")
+        src = str(src)[:40] if isinstance(src, str) and src.strip() else None
         # meta 行是宿主/麦克风状态（叫醒失败、录音状态），不是聊天内容：不进气泡，
         # 放到标题栏下面那行状态里，别把四条消息挤掉。
         if role == "meta":
-            return {"role": "meta", "text": str(text or ""), "stamp": "", "at": raw.get("at")}
+            return {"role": "meta", "text": str(text or ""), "stamp": "", "at": raw.get("at"), "src": src}
         if not isinstance(text, str) or not text:
             return None
         return {"role": role, "text": text,
                 "stamp": clock(raw.get("at")) if raw.get("at") is not None else "",
-                "at": raw.get("at")}
+                "at": raw.get("at"), "src": src}
 
     def add(self, msg: dict | None) -> bool:
         if not msg:

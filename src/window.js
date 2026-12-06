@@ -697,8 +697,37 @@ async function openWindowOnce({ force = false, log = () => {}, settleMs = 700, s
     }
 
     errTail = '';
+    /**
+     * **libpng 的 iCCP 警告不落日志**（issue #82 第 5 条）。
+     *
+     * 用 `tkinter.PhotoImage` 读带 iCCP 块的 PNG，libpng 会往 stderr 打
+     * `libpng warning: iCCP: known incorrect sRGB profile`。实测 `see-now-window.log`
+     * 48 行里 13 行是它 —— 真错误会被淹掉。这不是我们的错，也不是能修的（Tk 内部调的），
+     * 只能在落盘这一层拦掉。
+     *
+     * 按**整行**拦：stderr 的 chunk 会在任意字节处切开，所以留半行到下个 chunk 再判。
+     */
+    let pngNoise = 0;
+    let logCarry = '';
+    const cleanStderr = (chunk) => {
+      const lines = (logCarry + String(chunk)).split('\n');
+      logCarry = lines.pop() ?? '';
+      const kept = [];
+      for (const line of lines) {
+        if (/libpng warning: iCCP:/.test(line)) {
+          pngNoise += 1;
+          // 只留一行说明，免得后面看日志的人以为"图片没加载"
+          if (pngNoise === 1) kept.push('（libpng 的 iCCP 警告从这里起不再写进本日志 —— 它不是错误。）');
+          continue;
+        }
+        kept.push(line);
+      }
+      return kept.length ? `${kept.join('\n')}\n` : '';
+    };
     child.stderr?.on('data', (chunk) => {
-      const text = String(chunk);
+      // 启动失败时 `reason` 要的是**真错误**，所以 errTail 也用过滤后的文本
+      const text = cleanStderr(chunk);
+      if (!text) return;
       errTail = (errTail + text).slice(-4000);
       try { appendFileSync(logPath(), text); } catch { /* 打不开日志就只留内存里这份 */ }
     });

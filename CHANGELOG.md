@@ -1,5 +1,58 @@
 # Changelog
 
+## [0.4.0] - 2026-12-06
+
+### Added — 悬浮窗的外部写入契约：任何脚本都能一句话推进窗里（#82，xingyueDanYang）
+
+以前也能写 `chat.jsonl`，但那条路**全靠读源码猜**：字段含义、去重键、迟到规则、
+`role:"user"` 会叫醒模型这件事，全都没写在文档里 —— 任何一处改动，第三方就静默失效。
+现在把它变成契约：
+
+- **`docs/chat-stream.md`**：文件位置、四个字段（`role` / `text` / `at` 毫秒 / `src`）、
+  去重键 `(role, text, at)`、迟到只影响弹幕不影响气泡、送达语义、`role:"user"` 的副作用、稳定承诺。
+- **`src` 来源标记**：外部写入方给自己起个名字（`cli` / `ticker` / …），窗口**不渲染、只透传**
+  到消息里 —— 事后翻日志能分清"这句是模型说的还是脚本写的"。它**不参与去重**。
+  模型自己的 `say` 标 `src:"model"`。
+- **`npx dsh-see-window --say "…" [--src 名字] [--role …] [--json]`**：不用自己拼 JSONL。
+  `--json` 回 `{ok, delivered, alive, hidden, file, entry}` —— 第三方要判断"用户此刻看不看得见"
+  就看 `delivered`。窗没开也照样写（下次开窗会看到），但**不会**谎报送达。
+
+### Fixed — `say` 没送达时不再"静默成功"（#82 第 2 条）
+
+`watch` 的结果里本来有"窗没开 / 窗藏着"的提示，但 `peek` / `start` / `status` 带 `say` 时没有 ——
+调用方只能等下一次 `watch` 才知道那句话没人看见。现在所有 action 都带一条回执
+（`meta.sayDelivered`），`watch` 那两条更细的提示保持原样、不重复。
+
+### Fixed — 一格 < 480px 时明确说"读不了字"（#82 第 4 条）
+
+实测 2520 宽屏、2 帧拼图时一格只有 399×225，正文糊成一团，而返回值只报了"2 档" ——
+模型于是照着看、然后猜。现在会直接写："小字读不清（分辨率不够，不是没渲染），要读字用 `quality:"high"`。"
+
+### Fixed — `start` 说清"窗要 `watch` 才开"（#82 第 1 条）
+
+`start` 只起采集。中间那段时间采集在跑、窗不在，写进 `chat.jsonl` 的话没人看得见。
+这句话现在进返回值（只写文档的话模型不会去读），窗已经开着时不出噪音。
+
+### Fixed — `see-now-window.log` 不再被 libpng 警告刷屏（#82 第 5 条）
+
+用 `tkinter.PhotoImage` 读带 iCCP 块的 PNG，libpng 会往 stderr 打
+`libpng warning: iCCP: known incorrect sRGB profile`（实测 48 行日志里 13 行是这个）。
+落盘前按整行滤掉，只留一行说明；`errTail`（启动失败时的死因）也一起滤，免得真错误被淹没。
+
+### Docs — `window_protocol.py` 的头注释指向了不存在的文件（#82 第 6 条）
+
+原文写"Node 侧只看 `src/window-protocol.js`"，但没说**哪个包** —— 装 see-now 的人在自己包里找
+会扑空（它其实是 `dsh-watch-together/src/window-protocol.js`）。已补全并指明 see-now 侧的对等实现。
+
+### 核查后**没改**的两条
+
+- **#82 第 7 条（`ChatFeed.poll()` 从 offset 0 开始，开窗那一轮把整个文件读一遍）**：
+  现在的 `window.py` 在 build 时就调 `feed.reload()`（第 718 行），把 `_pos` 直接置到文件尾、
+  历史消息进 `messages` 但不进 `recent`。实测：文件里 2 条历史 → `_pos == size`（156/156）、
+  `poll()` 返回 `False`、`recent` 为空 ⇒ **不会把历史推成弹幕**。这条不成立，没动代码。
+- **#82 第 3 条（`peek` 缺一个"立刻给我最近一帧"的确定性入口）**：真问题，但要动取帧语义
+  （低分帧不参与唤醒评分、刚开/刚发完时返回手上那一张而不是空），单独排，不塞进这一版。
+
 ## [0.3.0] - 2026-12-03
 
 ### Added — `source: "rtmp"`：看 OBS 里**指定的那个场景**，哪怕主节目已经切走（#81，emibotz）

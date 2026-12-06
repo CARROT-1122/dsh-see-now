@@ -1,13 +1,16 @@
 """window_protocol.py — 悬浮窗与插件之间的 JSONL 接口。
 
-Node 侧只看 src/window-protocol.js；Python 侧只看这个文件。两边都不 import
-对方的实现，只共享这份很小的线格式：
+Node 侧只看 **`dsh-watch-together`** 的 `src/window-protocol.js`；Python 侧只看这个文件。两边都不
+import 对方的实现，只共享这份很小的线格式（早先这里只写"src/window-protocol.js"、没说哪个包，
+装 see-now 的人照注释在自己包里找会扑空 —— see-now issue #82 第 6 条。see-now 那侧的对等实现是
+`dsh-see-now/src/window.js` 的 `acceptWindowProtocol()`）：
 
     window-events.jsonl   插件 -> 窗口
     window-outbox.jsonl   窗口 -> 插件
 
 消息事件沿用 chat.jsonl 的 role/text/at 字段，所以旧窗口/浏览器仍可读 chat.jsonl；
-窗口按 (role, text, at) 去重，迁移期间不会出现两遍。
+窗口按 (role, text, at) 去重，迁移期间不会出现两遍。`src`（写这条消息的来源标记）
+是可选的透传字段：窗口不渲染它，只保留在消息里。
 """
 from __future__ import annotations
 
