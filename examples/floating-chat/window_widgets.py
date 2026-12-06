@@ -137,7 +137,14 @@ class ChatFeed:
             self._pos = 0
 
     def poll(self) -> bool:
-        """增量读；返回是否有变化。本轮新增的消息放在 `self.recent`。"""
+        """增量读；返回是否有变化。本轮新增的消息放在 `self.recent`。
+
+        **末尾半行不能被吃掉**：写入方（插件、`--say`、第三方脚本）是"append 一行"，
+        读的这一刻那一行可能只写了一半。以前这里读到就推进 `_pos`，半行 `json.loads`
+        失败被 `continue` 丢掉，而位置已经越过去了 —— 那条消息**永久丢失**，
+        用户侧表现是"我在窗里说话，它没反应"（偶发，越忙越容易）。
+        现在把不完整的尾巴退回未读位置，下一拍重读。
+        """
         self.recent = []
         try:
             size = self.path.stat().st_size
@@ -148,10 +155,22 @@ class ChatFeed:
             return True
         if size == self._pos:
             return False
-        with open(self.path, "r", encoding="utf-8") as f:
+        # **二进制读**：`_pos` 是 `stat().st_size` 的字节口径，文本模式在 Windows 上
+        # 会把 \r\n 折成 \n，按"字符数"退位置会退错（少读或多读一个换行）。
+        with open(self.path, "rb") as f:
             f.seek(self._pos)
-            data = f.read()
+            raw = f.read()
             self._pos = f.tell()
+        cut = raw.rfind(b"\n")
+        if cut < 0:
+            # 整段都是半行：一个字节都不消费，下一拍重读
+            self._pos -= len(raw)
+            return False
+        tail = raw[cut + 1:]
+        if tail:
+            self._pos -= len(tail)
+            raw = raw[:cut + 1]
+        data = raw.decode("utf-8", "replace")
         changed = False
         before = len(self.messages)
         for line in data.splitlines():
@@ -222,7 +241,7 @@ class TextLayer:
     # ---- 绘制 ----
 
     def draw(self, x, y, text, anchor="center", fill=COLOR_LIGHT,
-             size=11, bold=False, max_width=None, tags=(), shadow=False,
+             size=11, bold=False, tags=(), shadow=False,
              adapt=True) -> None:
         """按字符拆开建 item；anchor 支持 w/e/center 与 n/s 变体。
 
@@ -234,17 +253,10 @@ class TextLayer:
         font = self.fonts.get(size, bold)
         measure = font.measure
         linespace = font.metrics("linespace")
-        if max_width is not None:
-            lines, cur = [], ""
-            for ch in text:
-                if not cur or measure(cur + ch) <= max_width:
-                    cur += ch
-                else:
-                    lines.append(cur)
-                    cur = ch
-            lines.append(cur)
-        else:
-            lines = [text]
+        # 只有一个"行"：折行由调用方（`_fit_lines` / `_clip_text`）先做好再进来。
+        # 以前这里还有个 `max_width` 参数自带一套按字符折行 —— 全仓库没有任何调用方传它，
+        # 两套折行规则并存只会让人猜"到底哪套生效"。
+        lines = [text]
         top = anchor in ("n", "nw", "ne")
         right = anchor in ("e", "ne", "se")
         center = anchor in ("center", "n", "s")
@@ -287,7 +299,7 @@ class TextLayer:
 
     # ---- 翻色 ----
 
-    def adapt(self, frame: Image.Image | None) -> None:
+    def adapt(self, frame: Image.Image | None, gray=None) -> None:
         """按文字背后的暗部/亮部比例选色。
 
         **必须带滞回**：气泡是透明的，背后就是桌面/视频/网页。画面一动，这块
@@ -304,7 +316,13 @@ class TextLayer:
         if now - self._at < 0.12:
             return
         self._at = now
-        gray = np.asarray(frame.convert("L"))
+        # `gray` 可以由调用方传进来（那是**惰性**的：只有真要判颜色时才转）。
+        # 同一拍 `_adapt_bar` 也要同一份灰度 —— 以前各转一次整窗 2560×1600，
+        # 8Hz 下白烧一遍（用户侧看不出来，只是风扇转得更欢）。
+        if gray is None:
+            gray = np.asarray(frame.convert("L"))
+        elif callable(gray):
+            gray = gray()
         h, w = gray.shape[:2]
         for item in self.items:
             if item in self._fixed:      # 有底板的字：颜色固定，别跟着画面翻

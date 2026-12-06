@@ -353,6 +353,18 @@ export function readTuning({ env = process.env, readFile = readFileSync } = {}) 
     warnings.push('idleStopMin 必须是 0–1440 的整数（分钟），已用默认 3');
   }
 
+  /**
+   * 采集帧率。README 的 `see-now.json` 示例里一直写着 `"fps": 12`，
+   * 但 `readTuning` **从没解析过它** —— 写了也不生效，`index.js` 拿到 undefined 后
+   * 由采集层退回默认 12。这里补上解析（5–30，整数），行为不变、文档不再骗人。
+   */
+  let fps = TUNING_DEFAULTS.fps;
+  if (raw.fps !== undefined) {
+    const n = Number(raw.fps);
+    if (Number.isInteger(n) && n >= 5 && n <= 30) fps = n;
+    else warnings.push('fps 必须是 5–30 的整数，已用默认 12');
+  }
+
   const wakeBatch = clampInt(raw.wakeBatch, 1, 4, TUNING_DEFAULTS.wakeBatch);
   if (raw.wakeBatch !== undefined && Number(raw.wakeBatch) !== wakeBatch) {
     warnings.push('wakeBatch 必须是 1–4 的整数（攒够几张图才交），已用默认 1');
@@ -512,6 +524,7 @@ export function readTuning({ env = process.env, readFile = readFileSync } = {}) 
 
   return {
     enabled,
+    fps,
     maxAutonomousWakes,
     idleStopMin,
     wakeBatch,
@@ -540,7 +553,7 @@ export function readTuning({ env = process.env, readFile = readFileSync } = {}) 
 /** 面板能改的顶层键。`idleStopMs` 是派生的，不在这里 —— 传进来会被拒。 */
 export const WRITABLE_KEYS = Object.freeze([
   'enabled',
-  'maxAutonomousWakes', 'idleStopMin', 'wakeBatch', 'batchMaxWaitMs',
+  'maxAutonomousWakes', 'idleStopMin', 'wakeBatch', 'batchMaxWaitMs', 'fps',
   'imageTrigger', 'imageKeep', 'tierStyle', 'tierMap',
   'tierMode', 'tierCurve', 'tierThresholds',
   'defaultPace', 'speechPacing', 'scoreNormalize', 'maxCrop', 'listen',

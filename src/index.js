@@ -13,6 +13,7 @@ import { seeNowToolSpec, TOOL_TIMEOUT_MS, DEFAULT_BLOCK_SEC, TOOL_NAME } from '.
 import { SEE_NOW_HELP } from './help.js';
 import { interjectNote, replyReminder, clearInterjected } from './interject.js';
 import { appendSpoken, appendChat, lastSaidNote, lastSaidText, chatDir } from './chat.js';
+import { serviceOf } from './timer.js';
 import { ensureConfiguredVoice, detachAdapters, attachedAdapters, configuredVoiceAdapter, lastVoiceError } from './voice.js';
 import { speechSubscribers, onSpeech } from './speech.js';
 import { markSpeaking } from './listen.js';
@@ -149,17 +150,6 @@ export const inject = ['tools', 'attachments', 'sessionController'];
  * 就会把它改掉，省略就打到别人的历史上去了。
  */
 let afterDelivery = null;
-
-/** 可选服务：优先 `ctx.get()`，老宿主退回属性访问且包 try。 */
-function serviceOf(ctx, key) {
-  try {
-    if (typeof ctx?.get === 'function') {
-      const v = ctx.get(key);
-      if (v) return v;
-    }
-  } catch { /* 没声明 inject 时 get 陷阱会 throw */ }
-  try { return ctx?.[key] ?? null; } catch { return null; }
-}
 
 /**
  * 把返回值洗成**无损 JSON**。宿主会校验 `JSON.parse(JSON.stringify(v))` 与原值等价，
@@ -1762,6 +1752,9 @@ async function registerAll(ctx) {
 
       if (action === 'status') {
         const s = runner.status();
+        // 窗口状态只算一次：`windowLine()` 内部会 `windowReport()`，下面 meta 又要一份 ——
+        // 每次都是"读 pid + 读心跳 + 读配置"，status 被模型反复调，没必要算两遍
+        const windowNow = windowReport();
         const voice = voiceState();
         const lp = loop?.state() ?? null;
         /**
@@ -1802,7 +1795,7 @@ async function registerAll(ctx) {
             + `${s.reserved ? ` · 预留 1 张（${s.reserved.ageSec}s 前叫醒的，等 peek 取）` : ''}`
             + `${s.takes?.peekEmpty ? ` · peek 空过 ${s.takes.peekEmpty}/${s.takes.peek} 次` : ''}`
             // 窗口：**"它在看但我什么都没看到"时第一个要看的就是这一行**
-            + `\n${windowLine()}`
+            + `\n${windowLine(windowNow)}`
             + (s.window?.ok === false && s.window?.reason ? `\n  ↳ 开窗失败：${s.window.reason}` : '')
             // 指示框：用户屏幕上的"有人在看"。采集时被裁掉，所以模型看到的结果里没有它
             + (s.indicator?.running
@@ -1845,7 +1838,7 @@ async function registerAll(ctx) {
             + `\n听声音：${listenLine(s.listen)}`
             // 宿主 cookie 拥挤度：只快满了才出现（满了之后插件根本起不来，提醒不到）
             + cookieWarnLine(),
-          meta: { ...s, voice, loop: lp, window: windowReport() },
+          meta: { ...s, voice, loop: lp, window: windowNow },
         };
       }
 

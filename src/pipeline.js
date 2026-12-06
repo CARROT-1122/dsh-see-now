@@ -469,7 +469,14 @@ export function createPipeline(opts = {}) {
    * 长期跑会一直涨；这里只留切点，几百个顶天了。
    */
   const cutTimes = [];
-  const log = [];              // 每一帧为什么留下（离线标定用）
+  /**
+   * 每一帧为什么留下（离线标定用）。**有上限**：这个数组只在 `runStoryboard` 结束时
+   * 由 `get log()` 暴露给 `scripts/sim.mjs` 一类的离线脚本，但常驻循环每 2 秒跑一轮、
+   * 一轮几千帧 —— 不封顶就是纯粹的内存涨幅（注释自己都写着"长期跑会一直涨"）。
+   * 环形保留最近 4000 条，够离线对账；真要全量就用 `bin/` 里的离线工具。
+   */
+  const LOG_MAX = 4000;
+  const log = [];
 
   const stats = {
     frames: 0, kept: 0, cuts: 0, marks: 0, floors: 0, dupSkipped: 0,
@@ -593,6 +600,7 @@ export function createPipeline(opts = {}) {
       lastKeptHsv.set(entry.hsv);
 
     }
+    if (log.length >= LOG_MAX) log.splice(0, log.length - LOG_MAX + 1);
     log.push({
       t: +entry.t.toFixed(2), via, level: lv, tier, score: +(entry.score ?? 0).toFixed(1),
       dup: dup === null ? null : +dup.toFixed(1),

@@ -235,20 +235,19 @@ function isDda(source, engine, platform = process.platform) {
  */
 export function captureArgs({
   source, width, height, fps, ffmpegPath = 'ffmpeg', engine = 'auto',
-  fast = true, sws = 'area', platform = process.platform,
+  platform = process.platform,
 } = {}) {
   const args = [ffmpegPath, '-hide_banner', '-v', 'error', '-nostdin'];
   const engineUsed = source?.engine ?? engine;
-  if (fast) {
-    // `-fflags nobuffer` 只对**直播式**输入有意义，而且它会把 `-re` 的文件回放直接堵死
-    // （实测：加上它、配上 -re，4 秒一个字节都不出；去掉立刻 57MB）。
-    // RTMP/FLV probing can consume the initial video packets; keep them for decoding.
-    if (source?.kind !== 'file' && source?.kind !== 'rtmp') args.push('-fflags', 'nobuffer');
-    if (source?.kind === 'rtmp') args.push('-analyzeduration', '500000', '-probesize', '32768');
-    args.push('-flags', 'low_delay');
-    if (source?.kind === 'obs' || source?.kind === 'camera') {
-      args.push('-probesize', '32', '-analyzeduration', '0');
-    }
+  // 低延迟那一组参数。以前是 `fast = true` 参数，全仓库没有任何调用方传过 false ——
+  // 留着等于给"以后可能有人关掉"留一个从没被验证过的分支，删掉，行为不变。
+  // `-fflags nobuffer` 只对**直播式**输入有意义，而且它会把 `-re` 的文件回放直接堵死
+  // （实测：加上它、配上 -re，4 秒一个字节都不出；去掉立刻 57MB）。
+  if (source?.kind !== 'file' && source?.kind !== 'rtmp') args.push('-fflags', 'nobuffer');
+  if (source?.kind === 'rtmp') args.push('-analyzeduration', '500000', '-probesize', '32768');
+  args.push('-flags', 'low_delay');
+  if (source?.kind === 'obs' || source?.kind === 'camera') {
+    args.push('-probesize', '32', '-analyzeduration', '0');
   }
   args.push(...sourceArgs(source, {
     engine, fps, platform,
@@ -267,7 +266,8 @@ export function captureArgs({
     const r = source.region;
     filters.push(`crop=${r.w}:${r.h}:${r.x}:${r.y}`);
   }
-  filters.push(`scale=${width}:${height}:flags=${sws}`);
+  // 缩放算法固定 area：缩到拼图格子这个倍数时，area 与 bicubic 视觉无差但快一半（实测见 scan.js）
+  filters.push(`scale=${width}:${height}:flags=area`);
   args.push('-vf', filters.join(','));
 
   if (source?.kind !== 'screen' || (platform === 'darwin' || engineUsed === 'avfoundation')) {

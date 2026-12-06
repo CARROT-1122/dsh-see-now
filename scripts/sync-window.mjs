@@ -112,18 +112,48 @@ if (!upstream) {
   process.exit(1);
 }
 
+const ASSETS = [
+  'mic-dsh.png', 'mic.py', 'aec.py', 'window_protocol.py',
+  'glass_geometry.py', 'glass_capture.py', 'glass_cpu.py', 'glass_gpu.py',
+  'glass_static.py',
+  'glass_window.py', 'glass_window_gpu.py', 'window_widgets.py',
+  // 最小化到托盘 + 弹幕：窗口 `import` 这两个，漏一个就是"能装、装完起不来"
+  'tray.py', 'danmaku.py',
+];
+
 const src = readFileSync(upstream.p, 'utf8');
 const want = withMark(src);
 const have = existsSync(DEST) ? readFileSync(DEST, 'utf8') : null;
 const same = have !== null && stripMark(have) === stripMark(want);
 
 if (checkOnly) {
-  if (same) {
-    say(`[sync-window] 一致（${upstream.from}，${src.length} 字节）`);
+  /**
+   * `--check` 要连**所有**要同步的文件一起查，不能只查 window.py。
+   *
+   * 以前这里判完 window.py 就 `exit`，后面那份 ASSETS 循环只有"写入"分支才会跑 ——
+   * 于是 `npm run check:window` 永远报"一致"，而 window_widgets / glass_* / mic.py
+   * 漂了也发现不了（真漂移的表现是"用户机器上起不来"，开发机上永远看不出来）。
+   *
+   * 比较前统一换行：Windows 检出是 CRLF，逐字节比会把"只差行尾"报成漂移。
+   */
+  const drifted = [];
+  if (!same) drifted.push('window.py');
+  for (const name of ASSETS) {
+    const from = join(dirname(upstream.p), name);
+    const to = join(dirname(DEST), name);
+    if (!existsSync(from)) continue;
+    const a = readFileSync(from, 'utf8').replace(/\r\n/g, '\n');
+    const b = existsSync(to) ? readFileSync(to, 'utf8').replace(/\r\n/g, '\n') : null;
+    if (b !== a) drifted.push(name);
+  }
+  if (!drifted.length) {
+    say(`[sync-window] 一致（window.py + ${ASSETS.length} 个资源）`);
+    say(`              上游：${upstream.p}（${upstream.from}）`);
     process.exit(0);
   }
   process.stderr.write(
-    `[sync-window] 包内的 window.py 和上游不一致（上游：${upstream.from}）\n` +
+    `[sync-window] 包内这些文件和上游不一致（上游：${upstream.p}，来自 ${upstream.from}）：\n` +
+    drifted.map((n) => `  · ${n}`).join('\n') + '\n' +
     '  跑 `npm run sync:window` 或 `npm pack`（prepack 会自动同步）。\n',
   );
   process.exit(1);
@@ -147,14 +177,6 @@ if (same) {
  * 这是 issue #2 第 3 条（spawn 失败静默）的一个真根因：包内那份 window.py
  * 在只装了 see-now、没装 watch-together 的机器上必崩。
  */
-const ASSETS = [
-  'mic-dsh.png', 'mic.py', 'aec.py', 'window_protocol.py',
-  'glass_geometry.py', 'glass_capture.py', 'glass_cpu.py', 'glass_gpu.py',
-  'glass_static.py',
-  'glass_window.py', 'glass_window_gpu.py', 'window_widgets.py',
-  // 最小化到托盘 + 弹幕：窗口 `import` 这两个，漏一个就是"能装、装完起不来"
-  'tray.py', 'danmaku.py',
-];
 const srcDir = dirname(upstream.p);
 const destDir = dirname(DEST);
 for (const name of ASSETS) {

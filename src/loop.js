@@ -31,6 +31,7 @@
 import { startTicker, wakeWithRetry } from './timer.js';
 import { windowAlive, windowPidAlive } from './window.js';
 import { appendSpoken, chatWatcherShared, chatWaiterCount, lastSaidNote } from './chat.js';
+import { TUNING_DEFAULTS } from './tuning.js';
 import { noteInterjected } from './interject.js';
 import { onSpeech, speechSubscribers } from './speech.js';
 import { estimateSpeechMs, nextProactiveAt } from './pacing.js';
@@ -55,10 +56,15 @@ const TICK_MS = 2000;
 /** 连续这么多次叫不醒就停：会话没了还每 8 秒烧一次模型，是最贵的失败模式 */
 const WAKE_FAILS_MAX = 2;
 
-/** 没开悬浮窗、用户又这么久没说话 → 认为没人看，收工 */
-export const IDLE_STOP_MS = 3 * 60 * 1000;
+/**
+ * 没开悬浮窗、用户又这么久没说话 → 认为没人看，收工。
+ *
+ * 值从 `TUNING_DEFAULTS` 派生：`tuning.js` 的文件头就说它存在的理由之一是把这两个数收回一处，
+ * 以前这里又各写了一遍 `3 * 60 * 1000` / `8` —— 改配置默认值时这两处不会跟着动。
+ */
+export const IDLE_STOP_MS = TUNING_DEFAULTS.idleStopMin * 60 * 1000;
 /** 连续这么多次自动唤醒都没有用户搭理 → 收工（防"窗开着但人走了"/模型自己读图循环） */
-export const MAX_AUTONOMOUS_WAKES = 8;
+export const MAX_AUTONOMOUS_WAKES = TUNING_DEFAULTS.maxAutonomousWakes;
 
 /**
  * 该不该因为「没人在看」收工 —— 返回**原因**，null = 还想继续陪着。
@@ -349,7 +355,9 @@ export function startLoop({
    *   - `steer`：用户打在悬浮窗里的话 —— **下一个 step 就到**，会话正在跑也立刻看得见
    *   - `followup`（默认）：机器自己叫的「有新画面了」—— 排到下一轮，不打断正在跑的任务
    */
-  async function wake(text, { cooldownMs = WAKE_MIN_GAP_MS, mode = 'followup' } = {}) {
+  async function wake(text, { mode = 'followup' } = {}) {
+    // 以前这里有个 `cooldownMs` 参数，函数体一次都没读过（节流在 `nextProactiveAt()` 那边）——
+    // 留着只会让调用方以为传了有用。
     lastWakeAt = Date.now();
     const r = await wakeWithRetry({
       ctx, sessionId: owner, text, mode, log,
@@ -475,7 +483,10 @@ export function startLoop({
         noteInterjected(said);          // 记待回执：没带 say 回的话下一轮会被顶
         const text = `[看屏幕·用户插话] 「${said}」\n`
           + '**先说话，再干活** —— 用 `say` 回他（普通回复他一个字都看不到，也不会被念）。'
-          + '要同时看一眼就调 `see_now({action:"peek"})`，图马上给你。';
+          + '要同时看一眼就调 `see_now({action:"peek"})`；'
+          // 只听模式（`enterListen()`）会把采集停掉 —— 那时 peek 只会回"还在攒"。
+          // 别把话说满，给模型一条"没图就走 watch"的退路。
+          + 'peek 说没图就用 `see_now({action:"watch"})`（采集可能停在只听模式，watch 会重新起）。';
         // **人在窗口里说的话走 steer**：马上进当前这一轮。走 followup 的话，
         // 会话正忙时这条会一直躺在 next-turn 队列里，用户看到的就是"打进去没反应"
         // （实测：22:22 窗里说「现在正常吗」，会话那边记的是 `agent/inbox/spliced

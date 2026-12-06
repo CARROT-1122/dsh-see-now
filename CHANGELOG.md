@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.4.1] - 2026-12-06
+
+### Fixed — 文件源上点跳转/改清晰度必报错
+
+`seek()` / `configure()` 都先 `await teardown()`，而 teardown 会把 `source` 置成 null；
+两处偏偏在 teardown **之后**才读 `source` —— `{...null}` 变成 `{}`，`start()` 报
+`unknown source kind: undefined`（configure 更直接：读 null 的属性）。现在先把源存下来。
+补了一条用真实文件源走 `start → seek → configure` 的回归测试（旧代码上必红）。
+
+### Fixed — `fps` 是"文档里有、代码不认"的配置项
+
+README 的 `see-now.json` 示例一直写着 `"fps": 12`，但 `readTuning()` 从没解析过它 ——
+改了不生效，`index.js` 拿到 undefined 后由采集层退回默认值。现在解析（5–30 整数），
+写错会进 `warnings`。
+
+### Fixed — `help` 里四处和代码相反
+
+`normal` 的叫醒间隔（写 20 秒，实际 `wakeGapSec` 15）、tier 的方向（写"full 升一档"，
+实际是格子变大）、`imageKeep: 0` 的语义（写"关掉"，实际是"全省"；关闭要 `imageTrigger: 0`）、
+以及 action 列表漏了 `pause / resume / seek / configure`。
+
+### Fixed — 插话唤醒文案承诺了拿不到的图
+
+"要同时看一眼就调 `peek`，图马上给你" —— 但只听模式（`enterListen()`）会把采集停掉，
+那时 peek 只会回"还在攒"。现在文案给出退路：没图就走 `watch`（它会重新起采集）。
+
+### Changed — 每处只算一遍
+
+- `status` 同一段文本里算两遍窗口状态（`windowLine()` 内部一次 + meta 一次），改成一次复用。
+- `pipeline` 的标定 `log` 数组没有上限（常驻循环每 2 秒一轮、一轮几千帧），封顶 4000 条。
+- `captureArgs` 的 `fast` / `sws` 两个参数全仓库没人传过（恒为 `true` / `'area'`）→ 删除参数、内联常量。
+- `loop.wake()` 的 `cooldownMs` 参数函数体一次都没读过 → 删除。
+- `index.js` 自己那份 `serviceOf()` 与 `timer.js` 的逐行重复 → 改为 import。
+
+### Fixed — `npm run check:window` 什么都不校验
+
+`--check` 判完 `window.py` 就 `exit`，后面那份 14 个资源的清单只在"写入"分支才跑 ——
+`window_widgets.py` / `glass_*` / `mic.py` 漂了也发现不了。现在逐个比（换行归一），
+并打印真正的上游路径。
+
 ## [0.4.0] - 2026-12-06
 
 ### Added — 悬浮窗的外部写入契约：任何脚本都能一句话推进窗里（#82，xingyueDanYang）

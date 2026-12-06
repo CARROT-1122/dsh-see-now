@@ -893,11 +893,6 @@ class LiveGlass:
         self._renderer.set_geometry(geo)
         self.canvas.config(width=geo.width, height=geo.height)
 
-    def _apply_shapes(self, shapes) -> None:
-        """气泡宽度/高度变了：尺寸相关的遮罩/折射图直接复用，只重算框。"""
-        with self._geo_lock:
-            self._set_geometry(self._geo.with_shapes(shapes))
-
     # ---- 窗口外观 ----
 
     def _intro_step(self, n: int) -> None:
@@ -997,7 +992,8 @@ class LiveGlass:
 
     # ---- 聊天轮询 ----
 
-    def _poll_chat(self) -> None:
+    def _poll_chat_body(self) -> None:
+        """一轮轮询的**实际工作**，不负责排下一拍（排拍子在 `_poll_chat`）。"""
         try:
             self._sync_config()
             if self._hidden and self._hotkey_down():
@@ -1019,8 +1015,23 @@ class LiveGlass:
                 self._sync_tray_tip()
         except Exception as exc:
             print("chat poll error", exc, flush=True)
+
+    def _poll_chat(self) -> None:
+        self._poll_chat_body()
         if not self._stop.is_set():
             self.root.after(250, self._poll_chat)
+
+    def _poll_chat_once(self, delay_ms: int = 40) -> None:
+        """**只跑一拍**，不排下一拍。
+
+        发完消息想立刻看到气泡时用它。以前 `_send` 里直接 `after(40, self._poll_chat)`，
+        而 `_poll_chat` 末尾会再自排一拍 —— **每发一条消息就多一条永不退出的 250ms 链**，
+        发 10 条就有 11 条链各做一次配置解析 + 几个 stat，用户侧表现是越聊越卡。
+        """
+        try:
+            self.root.after(delay_ms, self._poll_chat_body)
+        except Exception:
+            pass
 
     def _sync_config(self) -> None:
         """配置文件变了：样式、模式、弹幕都跟着改（不用重开窗口）。
@@ -1067,7 +1078,8 @@ class LiveGlass:
         except Exception:
             pass
         self._render_input()
-        self.root.after(40, self._poll_chat)
+        # 只补一拍，不新起一条链（见 `_poll_chat_once` 的注释）
+        self._poll_chat_once()
         return "break"
 
     def _wheel(self, e):
@@ -2151,7 +2163,7 @@ class LiveGlass:
         self.text.adapt(frame)
         self._adapt_bar(frame)
 
-    def _adapt_bar(self, frame) -> None:
+    def _adapt_bar(self, frame, gray=None) -> None:
         """最上面细条随背景切换深浅（同样要滞回，理由见 TextLayer.adapt）。"""
         if frame is None or self._bar is None:
             return
@@ -2162,7 +2174,7 @@ class LiveGlass:
         mid = self._geo.width // 2
         half = max(50, self._bar_len // 2)
         try:
-            arr = np.asarray(frame.convert("L"))
+            arr = gray() if callable(gray) else (gray if gray is not None else np.asarray(frame.convert("L")))
         except Exception:
             return
         patch = arr[max(0, BAR_Y - 6):BAR_Y + 12, max(0, mid - half):mid + half]
@@ -2308,8 +2320,17 @@ class LiveGlass:
                 self._img = ImageTk.PhotoImage(out, master=self.canvas)
                 self.canvas.itemconfigure(self._bg, image=self._img)
                 self.canvas.tag_lower(self._bg)
-                self.text.adapt(out)
-                self._adapt_bar(out)
+                # 同一拍只转一次灰度：两边各自有节流（0.12s / 0.25s），
+                # 用惰性 getter 就不会"谁都没用上却先转了"。
+                _gray_cache = {}
+
+                def _gray(_out=out, _c=_gray_cache):
+                    if "a" not in _c:
+                        _c["a"] = np.asarray(_out.convert("L"))
+                    return _c["a"]
+
+                self.text.adapt(out, gray=_gray)
+                self._adapt_bar(out, gray=_gray)
             except Exception as exc:
                 print("draw error", exc, flush=True)
             cost_ms = (time.perf_counter() - t_draw) * 1000.0

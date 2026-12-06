@@ -89,3 +89,28 @@ test('seek 拒绝非法位置', async () => {
   assert.equal(r.reason, 'invalid-position');
   runner.stop();
 });
+
+/**
+ * `seek`/`configure` 会先 `teardown()`，而 teardown 把 `source` 置成 null。
+ * 以前两处都在 teardown **之后**才读 `source` —— 文件源上点一下跳转就是
+ * `unknown source kind: undefined`（configure 更直接：读 null 的属性）。
+ * 这条用真实文件源走一遍，钉住"重开时拿的是原来那个源"。
+ */
+test('文件源：seek / configure 重开采集时仍然认识原来的源', async (t) => {
+  const clip = makeFixture();
+  const runner = createRunner();
+  t.after(() => runner.stop());
+
+  const started = await runner.start({ src: { kind: 'file', path: clip, realtime: true } });
+  assert.equal(started.source?.kind, 'file', `start 应成功：${JSON.stringify(started)}`);
+
+  const seeked = await runner.seek(5);
+  assert.equal(seeked.ok, true, `seek 不该报错：${JSON.stringify(seeked)}`);
+  assert.equal(seeked.playback?.positionSec, 5);
+
+  const configured = await runner.configure({ quality: 'high' });
+  assert.equal(configured.ok, true, `configure 不该报错：${JSON.stringify(configured)}`);
+
+  // 采集中途重启过，但"现在是哪个源"仍然是这条文件
+  assert.equal(runner.status().source?.kind, 'file');
+});

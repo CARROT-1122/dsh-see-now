@@ -923,11 +923,15 @@ export function createRunner({
       return { ok: false, reason: 'invalid-position', text: PLAYBACK_REASONS['invalid-position'], playback: playback() };
     }
     if (source?.kind !== 'file') return { ok: false, reason: 'not-file', text: PLAYBACK_REASONS['not-file'], playback: playback() };
+    // **先把源存下来**：`teardown()` 会把 `source` 置成 null（那是"当前没有源"的真相），
+    // 之后再读 `source` 拿到的是 null —— `{...null}` 变成 `{}`，`start()` 报
+    // "unknown source kind"，用户点一下跳转就报错。实测踩过（0.4.0 之前就有）。
+    const prev = source;
     // 跳转要**真的重开采集**：ffmpeg 已经按旧起点在解码，光改状态不会让画面变。
     await teardown('seek');
     playbackPosition = position;
     playbackState = 'playing';
-    await start({ src: { ...source, seek: position }, quality, restart: true });
+    await start({ src: { ...prev, seek: position }, quality, restart: true });
     publishPlayback();
     return { ok: true, text: `已跳转到 ${position}s。`, playback: playback() };
   }
@@ -936,8 +940,10 @@ export function createRunner({
     if (source?.kind !== 'file') return { ok: false, reason: 'not-file', text: PLAYBACK_REASONS['not-file'], playback: playback() };
     // 「不改档位」= 保持当前档位，而不是打回默认档。
     const next = options.quality ?? quality;
+    // 同上：teardown 之后 `source` 是 null，必须用存下来的那份
+    const prev = source;
     await teardown('configure');
-    await start({ src: source, quality: next, restart: true });
+    await start({ src: prev, quality: next, restart: true });
     publishPlayback();
     return { ok: true, text: `清晰度已切到 ${next}。`, playback: playback() };
   }
