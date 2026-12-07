@@ -37,10 +37,10 @@ export function installHint() {
   const has = (bin) => {
     try { return spawnSync('which', [bin], { stdio: 'ignore' }).status === 0; } catch { return false; }
   };
-  if (has('pacman')) return 'pacman -S python-gobject gstreamer gst-plugin-pipewire';
-  if (has('apt')) return 'sudo apt install python3-gi gstreamer1.0-tools gstreamer1.0-pipewire';
-  if (has('dnf')) return 'sudo dnf install python3-gobject gstreamer1-plugins-base pipewire-gstreamer';
-  if (has('zypper')) return 'sudo zypper install python3-gobject gstreamer pipewire-gstreamer';
+  if (has('pacman')) return 'pacman -S python-gobject gstreamer gst-plugins-base-libs gst-plugins-good gst-plugin-pipewire';
+  if (has('apt')) return 'sudo apt install python3-gi gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pipewire';
+  if (has('dnf')) return 'sudo dnf install python3-gobject gstreamer1-plugins-base gstreamer1-plugins-good pipewire-gstreamer';
+  if (has('zypper')) return 'sudo zypper install python3-gobject gstreamer gstreamer-plugins-base gstreamer-plugins-good pipewire-gstreamer';
   return '装上 python-gobject / gstreamer / gst-plugin-pipewire（发行版各自的包名）';
 }
 
@@ -55,8 +55,12 @@ export const PORTAL_HINTS = Object.freeze({
     + '无 xdg-desktop-portal），portal 采集起不来。**装包解决不了，该装的你已经装了。**'
     + '常见于 proot / 容器 / SSH 无图形环境。换一个有桌面的会话跑，'
     + '或者改用 source:"file" 看本地视频 / 手机端 see-on-phone 拍屏。',
-  'permission-denied': '桌面拒绝了选屏授权：重新 watch 一次，在弹出的选屏框里点"允许 / 共享"。'
-    + '之前点过拒绝的话，删掉 ~/.dsh/see-now/portal-token.json 再来。',
+  'permission-denied': '用户取消了选屏或桌面拒绝了共享。需要采集时再打开选屏框并允许共享。',
+  'portal-unavailable': '当前桌面会话没有可用的 ScreenCast 后端。检查 xdg-desktop-portal '
+    + '和桌面对应的后端（如 KDE、GNOME、Hyprland 或 wlroots）。',
+  'handshake-failed': 'Portal 握手失败。查看 lastError 中的方法名以及桌面 Portal 的日志。',
+  'selection-timeout': '等待选择共享显示器超时。需要采集时重新选择显示器并确认。',
+  'invalid-region': '区域与当前采集流不匹配。重新框选区域，或清除已保存的区域。',
   'capture-failed': '共享中断：用户点了"停止共享"、显示器休眠、或 KWin 重启过。'
     + '已经自动重连过还是失败 —— 下一次 watch 会再试；一直失败就看 xdg-desktop-portal '
     + '是否在跑（systemctl --user status xdg-desktop-portal）。',
@@ -103,14 +107,18 @@ export function classify(code, stderrTail) {
    *   （proot / 容器 / SSH 无图形环境）
    * 这条要排在 `code === 1` 前面，否则永远进不来。
    */
-  if (/autolaunch D-Bus|without X11 \$DISPLAY|cannot open display|Unable to init server|XDG_RUNTIME_DIR.{0,24}not set/i
+  if (code === 7 || /autolaunch D-Bus|without X11 \$DISPLAY|cannot open display|Unable to init server|XDG_RUNTIME_DIR.{0,24}not set/i
     .test(tail)) {
     return 'no-desktop-session';
   }
-  if (code === 1 || /python3-gi|gst-inspect|pipewiresrc|module named 'gi'/i.test(tail)) {
+  if (code === 8) return 'selection-timeout';
+  if (code === 6) return 'portal-unavailable';
+  if (code === 5) return 'invalid-region';
+  if (code === 1 || /python3-gi|gst-inspect|module named 'gi'|no element ["']/i.test(tail)) {
     return 'dependency-missing';
   }
-  if (code === 2 || /被拒绝|取消|cancelled|denied/i.test(tail)) return 'permission-denied';
+  if (code === 2 || /用户.*取消|cancelled by (the )?user/i.test(tail)) return 'permission-denied';
+  if (code === 4) return 'handshake-failed';
   return 'capture-failed';
 }
 
@@ -161,7 +169,27 @@ export function spawnPortalFrames({
   let attempt = 0;
   let retryTimer = null;
   let firstTimer = null;
-  let restarting = false;
+  let resolveDone;
+  const requested = { width, height, fps, crop, region };
+  let maxFrameBytes = width * height * 3;
+
+  const clearTimers = () => {
+    clearTimeout(retryTimer);
+    clearTimeout(firstTimer);
+    retryTimer = null;
+    firstTimer = null;
+  };
+
+  const stopped = (code = null) => ({ frames: n, ms: Date.now() - t0, code });
+
+  const terminate = (worker) => {
+    worker.stdin.end();
+    worker.kill('SIGTERM');
+    // 允许 Gst 退出并让 worker 调用 Session.Close，超时后再强制结束。
+    const fallback = setTimeout(() => worker.kill('SIGKILL'), 3500);
+    fallback.unref?.();
+    worker.once('close', () => clearTimeout(fallback));
+  };
 
   const deliver = (buf) => {
     const i = n;
@@ -171,26 +199,22 @@ export function spawnPortalFrames({
   };
 
   const done = new Promise((resolve, reject) => {
-    const settle = (code, kind) => {
-      clearRetry();
-      if (kind === 'resolve') resolve({ frames: n, ms: Date.now() - t0, code });
-      else reject(code);
+    resolveDone = resolve;
+    const settle = (error, code = null) => {
+      clearTimers();
+      if (error) reject(error);
+      else resolve(stopped(code));
     };
 
-    const clearRetry = () => {
-      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
-    };
-
-    const failure = (code) => {
+    const failure = (code, signal, reason = null) => {
       const stderrTail = err.trim().slice(-1000) || null;
       const category = classify(code, stderrTail);
-      const error = new Error(
-        `portal 采集退出 ${code}（运行 ${Math.round((Date.now() - t0) / 1000)}s / ${n} 帧）: `
-        + `${err.trim().split('\n').slice(-3).join(' ') || '无 stderr'}`,
-      );
+      const detail = err.trim().split('\n').slice(-3).join(' ') || '无 stderr';
+      const summary = reason ?? `Portal 采集退出（${code ?? signal}，已收到 ${n} 帧）`;
+      const error = new Error(`${summary}。${detail}`);
       error.code = code;
       error.stderrTail = stderrTail;
-      error.errorInfo = { category, stage: 'exit', code, signal: null, stderrTail };
+      error.errorInfo = { category, stage: 'exit', code, signal, stderrTail };
       const hint = PORTAL_HINTS[category];
       if (hint) error.message += `\n  ↳ ${hint}`;
       return error;
@@ -198,6 +222,8 @@ export function spawnPortalFrames({
 
     const launch = () => {
       attempt += 1;
+      err = '';
+      const { width, height, fps, crop, region } = requested;
       const c = spawn(pythonPath, [
         workerPath,
         '--fps', String(fps),
@@ -211,55 +237,69 @@ export function spawnPortalFrames({
       ], { stdio: ['pipe', 'pipe', 'pipe'] });
       child = c;
 
-      /**
-       * 帧协议：**每帧 4 字节大端长度 + 负载**（只在 portal 这条路上）。
-       *
-       * 为什么不用裸流：换清晰度/region 会改帧长，裸流要靠"我上次告诉它多大"这种
-       * 跨进程状态来对齐 —— stdout 和 stderr 是两条管道，顺序没有保证。
-       * 长度头让每帧自带边界，重开 gst 时也不可能切歪。
-       */
-      let buf = Buffer.alloc(0);
+      let receivedFrame = false;
+      let firstFrameTimedOut = false;
+      let invalidFrame = false;
+      const header = Buffer.allocUnsafe(4);
+      let headerBytes = 0;
+      let frame = null;
+      let frameBytes = 0;
       c.stdout.on('data', (chunk) => {
-        buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
-        let off = 0;
-        while (buf.length - off >= 4) {
-          const len = buf.readUInt32BE(off);
-          if (len <= 0 || buf.length - off - 4 < len) break;
-          // 复制一份：subarray 会让整块 chunk 一直活着
-          deliver(Buffer.from(buf.subarray(off + 4, off + 4 + len)));
-          off += 4 + len;
+        let offset = 0;
+        while (!stopping && !invalidFrame && offset < chunk.length) {
+          if (!frame) {
+            const bytes = Math.min(header.length - headerBytes, chunk.length - offset);
+            chunk.copy(header, headerBytes, offset, offset + bytes);
+            headerBytes += bytes;
+            offset += bytes;
+            if (headerBytes < header.length) break;
+            const length = header.readUInt32BE(0);
+            if (length === 0 || length > maxFrameBytes) {
+              invalidFrame = true;
+              terminate(c);
+              break;
+            }
+            frame = Buffer.allocUnsafe(length);
+            headerBytes = 0;
+            frameBytes = 0;
+          }
+          // 管道分片往往远小于一帧。每段直接写入最终缓冲区，避免反复复制整帧前缀。
+          const bytes = Math.min(frame.length - frameBytes, chunk.length - offset);
+          chunk.copy(frame, frameBytes, offset, offset + bytes);
+          frameBytes += bytes;
+          offset += bytes;
+          if (frameBytes === frame.length) {
+            receivedFrame = true;
+            clearTimeout(firstTimer);
+            const complete = frame;
+            frame = null;
+            deliver(complete);
+          }
         }
-        if (off) buf = Buffer.from(buf.subarray(off));
       });
 
-      /**
-       * **12 秒一帧都没有 → 重开一次。**
-       *
-       * 实测 KDE 的 portal 偶尔会"握手成功、gst 也起了，但一帧都不来"（多次重开
-       * 采集 / portal 重启之后尤其常见）。以前这种情况要等满整个 watch（可能 300 秒）
-       * 才回一句"没看成"，看起来就像插件坏了。现在 12 秒没帧就自己重开，
-       * 最多还是 maxAttempts 次。
-       */
-      clearTimeout(firstTimer);
-      firstTimer = setTimeout(() => {
-        if (stopping || n > 0) return;
-        restarting = true;
-        onStderr?.(`[portal] ${Math.round(firstFrameMs / 1000)} 秒还没出帧，重开采集`);
-        try { c.kill('SIGTERM'); } catch { /* 已退出 */ }
-      }, firstFrameMs);
-      firstTimer.unref?.();
-
-      // 第一行 JSON 是握手结果（node / frame_bytes / fps），其余当日志往上传。
       const rl = readline.createInterface({ input: c.stderr });
       rl.on('line', (line) => {
         err = `${err}${line}\n`.slice(-stderrLimit);
+        let info;
         if (line.startsWith('{')) {
-          try {
-            const info = JSON.parse(line);
-            if (info?.ready) onReady?.(info);
-          } catch { /* 不是 JSON 就当日志 */ }
+          try { info = JSON.parse(line); } catch { /* 普通日志 */ }
+        }
+        if (info?.ready && !stopping) {
+          // 用户选屏走 worker 自己的超时。只有 Gst 已启动才开始等首帧。
+          if (!receivedFrame) {
+            firstTimer = setTimeout(() => {
+              firstFrameTimedOut = true;
+              terminate(c);
+            }, firstFrameMs);
+            firstTimer.unref?.();
+          }
+          onReady?.(info);
         }
         onStderr?.(line);
+      });
+      c.stdin.on('error', (e) => {
+        if (e.code !== 'EPIPE' && !stopping) onStderr?.(`[portal] 更新管道失败：${e.message}`);
       });
 
       c.on('error', (e) => {
@@ -269,46 +309,29 @@ export function spawnPortalFrames({
           stage: 'spawn', code: e?.code ?? null, signal: null, stderrTail: err.trim().slice(-1000) || null,
         };
         if (e?.code === 'ENOENT') e.message = `找不到 python（${pythonPath}）：${e.message}`;
-        settle(e, 'reject');
+        settle(e);
       });
 
-      c.on('close', (code) => {
-        if (child !== c) return;          // 已经被覆盖（重连过一次）
+      c.on('close', (code, signal) => {
+        if (child !== c) return;
         child = null;
         clearTimeout(firstTimer);
-        if (restarting) {
-          restarting = false;
-          if (attempt < maxAttempts && !stopping) {
+        if (stopping) { settle(null); return; }
+        if (invalidFrame) { settle(failure(code, signal, 'Portal worker 返回了无效的帧长度')); return; }
+        if (firstFrameTimedOut || code === 3 || code === 4) {
+          const reason = firstFrameTimedOut
+            ? `GStreamer 启动后 ${Math.round(firstFrameMs / 1000)} 秒未收到首帧`
+            : `Portal 采集中断（exit ${code}）`;
+          if (attempt < maxAttempts) {
             retryTimer = setTimeout(() => { retryTimer = null; launch(); }, retryDelayMs);
-            return;
+            onStderr?.(`[portal] ${reason}，重试 ${attempt + 1}/${maxAttempts}`);
+          } else {
+            settle(failure(code, signal, firstFrameTimedOut ? reason : null));
           }
-        }
-        // 重开几次还是 0 帧：给一句能照做的话，而不是让 watch 空等
-        if (n === 0 && attempt >= maxAttempts && !stopping) {
-          const error = new Error(
-            `portal 采集试了 ${maxAttempts} 次都没出帧 —— 多半是 xdg-desktop-portal 卡住了，`
-            + '跑 `systemctl --user restart xdg-desktop-portal` 再试',
-          );
-          error.errorInfo = {
-            category: 'capture-failed', stage: 'exit', code, signal: null,
-            stderrTail: err.trim().slice(-1000) || null,
-          };
-          settle(error, 'reject');
           return;
         }
-        // code === null = 被我们自己 kill 的（stop / 换清晰度 / 收工），那是正常收尾
-        if (code === null || stopping) { settle(null, 'resolve'); return; }
-        if (code === 0) { settle(code, 'resolve'); return; }
-        // 3/4 = 流断 / 握手失败：可恢复，重连；1/2 = 缺依赖 / 被拒：不重连
-        if ((code === 3 || code === 4) && attempt < maxAttempts && !stopping) {
-          onStderr?.(`[portal] 采集中断（exit ${code}），${retryDelayMs}ms 后重连：`
-            + `第 ${attempt + 1}/${maxAttempts} 次`);
-          // 这个定时器**不能 unref**：它和"刚退出的子进程"之间没有任何别的 handle，
-          // unref 之后事件循环会以为没事可做直接退出，重连就永远不会发生。
-          retryTimer = setTimeout(() => { retryTimer = null; launch(); }, retryDelayMs);
-          return;
-        }
-        settle(failure(code), 'reject');
+        if (code === 0) settle(null, code);
+        else settle(failure(code, signal));
       });
     };
 
@@ -332,7 +355,7 @@ export function spawnPortalFrames({
      */
     update({ width, height, fps, region, crop } = {}) {
       const c = child;
-      if (!c || !c.stdin || c.stdin.destroyed) return false;
+      if (stopping || !c?.stdin.writable) return false;
       const msg = { cmd: 'update' };
       if (width) msg.width = width;
       if (height) msg.height = height;
@@ -349,24 +372,29 @@ export function spawnPortalFrames({
       }
       try {
         c.stdin.write(`${JSON.stringify(msg)}\n`);
+        Object.assign(requested, {
+          width: width ?? requested.width,
+          height: height ?? requested.height,
+          fps: fps ?? requested.fps,
+          region,
+          crop,
+        });
+        maxFrameBytes = Math.max(maxFrameBytes, requested.width * requested.height * 3);
         return true;
       } catch {
         return false;
       }
     },
     stop() {
+      if (stopping) return;
       stopping = true;
       lastStopAt = Date.now();
-      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
-      if (firstTimer) { clearTimeout(firstTimer); firstTimer = null; }
+      clearTimers();
       // **不要把 child 置空**：close 回调靠 `child === c` 判断这一条是不是当前进程，
       // 置空会让它提前 return，`done` 永远不 settle（teardown 就吊死在这里）。
       const c = child;
-      if (!c) return;
-      try { c.kill('SIGTERM'); } catch { /* 已经没了 */ }
-      // gst 偶尔会拖住 SIGTERM：1.5 秒后补一刀，别让 teardown 吊死
-      const t = setTimeout(() => { try { c.kill('SIGKILL'); } catch { /* 已退出 */ } }, 1500);
-      t.unref?.();
+      if (!c) { resolveDone(stopped()); return; }
+      terminate(c);
     },
   };
 }

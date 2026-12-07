@@ -6,8 +6,7 @@ portal_stream.py — Linux（KDE/GNOME Wayland 与 X11 均可）屏幕采集 wor
       → 限帧 / 缩放 / 转 rgb24 → 写到 stdout（每帧 width*height*3 字节）。
 
 stdout 只放帧；日志和握手结果都走 stderr。
-stderr 第一行是 JSON：{"ready":true,"node":85,"fps":12,...}，父进程靠它知道
-帧长和帧率，之后按固定长度切流即可。
+stderr 在 GStreamer 启动后写出 ready JSON。stdout 每帧以 4 字节大端长度开头。
 
 退出码约定（父进程 portal-capture.js 按它分类报错）：
   0  被父进程正常停止（SIGTERM / 父进程死掉）
@@ -15,6 +14,10 @@ stderr 第一行是 JSON：{"ready":true,"node":85,"fps":12,...}，父进程靠�
   2  用户取消或拒绝了选屏授权
   3  流中断（gst 自己退出：用户点了"停止共享"、显示器休眠、KWin 重启）
   4  portal 握手失败 / 超时
+  5  区域无效
+  6  ScreenCast 后端不可用
+  7  无会话 D-Bus
+  8  等待用户选屏超时
 
 授权：首次运行桌面会弹一次选屏框；返回的 restore_token 存在
 ~/.dsh/see-now/portal-token.json，之后不再弹。
@@ -23,10 +26,9 @@ stderr 第一行是 JSON：{"ready":true,"node":85,"fps":12,...}，父进程靠�
 import argparse
 import json
 import os
-import random
+import secrets
 import select
 import signal
-import string
 import struct
 import subprocess
 import sys
@@ -38,7 +40,6 @@ SCREENCAST = "org.freedesktop.portal.ScreenCast"
 TOKEN_PATH = os.path.expanduser("~/.dsh/see-now/portal-token.json")
 
 SOURCE_MONITOR = 1        # SelectSources types: 1 = 整个显示器
-CURSOR_HIDDEN = 1         # cursor_mode: 1 = 不画光标
 PERSIST_PERMANENT = 2     # persist_mode: 2 = 授权永久保留（配合 restore_token）
 
 
@@ -53,8 +54,7 @@ def fail(code, msg):
 
 def token(prefix):
     """portal 的 handle_token 必须是合法 object path 片段。"""
-    tail = "".join(random.choices(string.ascii_lowercase + string.digits, k=8))
-    return f"{prefix}_{tail}"
+    return f"{prefix}_{secrets.token_hex(8)}"
 
 
 def die_with_parent():
@@ -94,14 +94,56 @@ class Portal:
     def __init__(self, GLib, Gio):
         self.GLib = GLib
         self.Gio = Gio
-        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        try:
+            self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        except GLib.Error as e:
+            fail(7, f"连不上桌面会话的 D-Bus: {e.message}")
         self.sender = self.bus.get_unique_name()[1:].replace(".", "_")
         self.loop = GLib.MainLoop()
 
-    def call(self, method, params, timeout=300):
+    def get_property(self, name):
+        # 直接请求属性可以唤醒按需启动的服务，也能确认它确实提供 ScreenCast。
+        try:
+            reply = self.bus.call_sync(
+                PORTAL, PORTAL_PATH, "org.freedesktop.DBus.Properties", "Get",
+                self.GLib.Variant("(ss)", (SCREENCAST, name)),
+                self.GLib.VariantType.new("(v)"), self.Gio.DBusCallFlags.NONE, 5000, None,
+            )
+            return reply.unpack()[0]
+        except self.GLib.Error as e:
+            remote = self.Gio.DBusError.get_remote_error(e)
+            if remote in {
+                "org.freedesktop.DBus.Error.ServiceUnknown",
+                "org.freedesktop.DBus.Error.NameHasNoOwner",
+                "org.freedesktop.DBus.Error.UnknownInterface",
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                "org.freedesktop.DBus.Error.UnknownProperty",
+                "org.freedesktop.DBus.Error.InvalidArgs",
+            }:
+                fail(6, f"ScreenCast.{name} 不可用: {e.message}")
+            fail(4, f"读取 ScreenCast.{name} 失败: {e.message}")
+
+    def open_pipewire_remote(self, session):
+        GLib, Gio = self.GLib, self.Gio
+        try:
+            reply, fds = self.bus.call_with_unix_fd_list_sync(
+                PORTAL, PORTAL_PATH, SCREENCAST, "OpenPipeWireRemote",
+                GLib.Variant("(oa{sv})", (session, {})),
+                GLib.VariantType.new("(h)"),
+                Gio.DBusCallFlags.NONE, 5000, None, None,
+            )
+            if fds is not None:
+                return fds.get(reply.unpack()[0])
+        except GLib.Error as e:
+            fail(4, f"OpenPipeWireRemote 失败: {e.message}")
+        fail(4, "OpenPipeWireRemote 没有返回文件描述符")
+
+    def call(self, method, signature, args=(), options=None, timeout=300):
         """调一个返回 (o) request handle 的 portal 方法，阻塞等 Response 信号。"""
         GLib, Gio = self.GLib, self.Gio
         req_token = token(method.lower())
+        request_options = dict(options or {}, handle_token=GLib.Variant("s", req_token))
+        params = GLib.Variant(signature, (*args, request_options))
         path = f"/org/freedesktop/portal/desktop/request/{self.sender}/{req_token}"
         box = {"done": False, "code": None, "results": None, "error": None}
 
@@ -124,7 +166,7 @@ class Portal:
         try:
             ret = self.bus.call_sync(
                 PORTAL, PORTAL_PATH, SCREENCAST, method, params,
-                GLib.VariantType.new("(o)"), Gio.DBusCallFlags.NONE, -1, None,
+                GLib.VariantType.new("(o)"), Gio.DBusCallFlags.NONE, 5000, None,
             )
             returned = ret.unpack()[0]
         except GLib.Error as e:
@@ -146,6 +188,8 @@ class Portal:
         self.bus.signal_unsubscribe(sub)
 
         if box["error"]:
+            if method == "Start":
+                fail(8, f"等待 Portal 选屏超时（{timeout}s）")
             fail(4, f"{method} 超时（{timeout}s）：portal 没有响应 —— "
                     "多半是没有图形会话（在 SSH / 服务器里跑），或者桌面后端没起。")
         if box["code"] != 0:
@@ -181,7 +225,7 @@ def check_deps():
     try:
         out = subprocess.run(
             ["gst-inspect-1.0", "pipewiresrc"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
         )
         if out.returncode != 0:
             fail(1, "gst 里没有 pipewiresrc（pacman -S gst-plugin-pipewire）")
@@ -189,7 +233,7 @@ def check_deps():
         fail(1, "找不到 gst-inspect-1.0（pacman -S gstreamer）")
     except subprocess.TimeoutExpired:
         fail(1, "gst-inspect-1.0 无响应（gstreamer 装坏了吗）")
-    return Gio, GLib
+    return Gio, GLib, b"target-object" in out.stdout
 
 
 def frame_layout(width: int, height: int):
@@ -236,88 +280,54 @@ def main():
     ap.add_argument("--handshake-timeout", type=int, default=300)
     args = ap.parse_args()
 
-    Gio, GLib = check_deps()
+    Gio, GLib, supports_target_object = check_deps()
     p = Portal(GLib, Gio)
-
-    # 先确认这台机器真的有 xdg-desktop-portal（+ ScreenCast 后端）。
-    # 没有的话 CreateSession 会拿到一个"永远收不到 Response"的请求，
-    # 用户看到的就是三行 "[portal] CreateSession/SelectSources/Start …" 之后一直等 ——
-    # 在无桌面的服务器/容器里很容易踩到。宁可立刻说清楚。
-    try:
-        names = p.bus.call_sync(
-            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
-            "ListNames", None, GLib.VariantType.new("(as)"), Gio.DBusCallFlags.NONE, 3000, None,
-        ).unpack()[0]
-    except GLib.Error as e:
-        fail(1, f"连不上会话总线（没有桌面会话？）：{e.message}")
-    if PORTAL not in names:
-        fail(1, "没有 xdg-desktop-portal：这是无桌面环境（服务器/容器），屏幕采集用不了。"
-                "需要装 xdg-desktop-portal + 对应桌面后端（KDE: xdg-desktop-portal-kde，"
-                "GNOME: xdg-desktop-portal-gnome），并且要在图形会话里运行。")
+    version = p.get_property("version")
+    if not (p.get_property("AvailableSourceTypes") & SOURCE_MONITOR):
+        fail(6, "当前 ScreenCast 后端不支持共享显示器")
 
     log("[portal] CreateSession …")
     res = p.call(
-        "CreateSession",
-        GLib.Variant("(a{sv})", ({
-            "handle_token": GLib.Variant("s", token("cs")),
-            "session_handle_token": GLib.Variant("s", token("sess")),
-        },)),
+        "CreateSession", "(a{sv})",
+        options={"session_handle_token": GLib.Variant("s", token("sess"))},
         timeout=15,
     )
     session = res["session_handle"]
+    try:
+        capture(p, session, args, version, supports_target_object)
+    finally:
+        close_session(p, session)
 
-    opts = {
-        "handle_token": GLib.Variant("s", token("ss")),
-        "types": GLib.Variant("u", SOURCE_MONITOR),
-        "multiple": GLib.Variant("b", False),
-        "cursor_mode": GLib.Variant("u", CURSOR_HIDDEN),
-        "persist_mode": GLib.Variant("u", PERSIST_PERMANENT),
-    }
-    restore = load_token()
-    if restore:
-        opts["restore_token"] = GLib.Variant("s", restore)
-        log("[portal] 用已保存的 restore_token（不再弹选屏框）")
+
+def capture(p, session, args, version, supports_target_object):
+    GLib = p.GLib
+    opts = {"types": GLib.Variant("u", SOURCE_MONITOR)}
+    if version >= 4:
+        opts["persist_mode"] = GLib.Variant("u", PERSIST_PERMANENT)
+        restore = load_token()
+        if restore:
+            opts["restore_token"] = GLib.Variant("s", restore)
+            log("[portal] 尝试恢复保存的共享来源")
     log("[portal] SelectSources …")
-    p.call("SelectSources", GLib.Variant("(oa{sv})", (session, opts)), timeout=20)
+    p.call("SelectSources", "(oa{sv})", (session,), opts, timeout=20)
 
     log("[portal] Start …（首次会弹选屏框）")
-    res = p.call(
-        "Start",
-        GLib.Variant("(osa{sv})", (session, "", {
-            "handle_token": GLib.Variant("s", token("st")),
-        })),
-        timeout=args.handshake_timeout,
-    )
+    res = p.call("Start", "(osa{sv})", (session, ""), timeout=args.handshake_timeout)
     streams = res.get("streams") or []
     if not streams:
-        fail(4, f"没有 stream：{res}")
+        fail(4, "Portal 没有返回采集流")
     node = streams[0][0]
     props = streams[0][1] or {}
-    # portal 会告诉我们流的真实尺寸（KDE 上是**逻辑像素**，不是设备像素）
+    # Portal 的 size 属于合成器坐标，可能不同于 Gst 实际收到的缓冲尺寸。
     size = props.get("size")
     stream_w, stream_h = (int(size[0]), int(size[1])) if size else (0, 0)
     if res.get("restore_token"):
         save_token(res["restore_token"])
         log("[portal] restore_token 已保存")
 
-    # **GNOME 必须用 OpenPipeWireRemote 拿 fd**：GNOME 的 screencast 跑在一个私有的
-    # pipewire 实例里（`pipewire -c filter-chain.conf`），会话总线上的客户端看不见那个
-    # 节点 —— 只给 `path=` 时 gst 会立刻退出、一帧都没有。KDE 的节点就在用户自己的
-    # pipewire 里，`path=` 就够。所以这里尽力拿 fd，拿不到就回退到 path=。
-    pw_fd = None
-    try:
-        _reply, _fdlist = p.bus.call_with_unix_fd_list_sync(
-            PORTAL, PORTAL_PATH, SCREENCAST, "OpenPipeWireRemote",
-            GLib.Variant("(oa{sv})", (session, {})),
-            GLib.VariantType.new("(h)"),
-            Gio.DBusCallFlags.NONE, 5000, None, None,
-        )
-        fds = _fdlist.peek_fds() if _fdlist is not None else []
-        if fds:
-            pw_fd = int(fds[0])
-            log(f"[portal] OpenPipeWireRemote → fd {pw_fd}")
-    except GLib.Error as e:
-        log(f"[portal] OpenPipeWireRemote 失败（回退 path=）：{e.message}")
+    # PipeWire 节点 ID 在显示器重连后可能复用，Portal v6 可返回稳定的 serial。
+    serial = props.get("pipewire-serial")
+    target = f"target-object={serial}" if supports_target_object and serial is not None else f"path={node}"
 
     region = None
     if args.region.strip():
@@ -327,16 +337,10 @@ def main():
             parts = []
         if len(parts) != 4:
             fail(5, f'region 要 "x,y,w,h" 四个整数，收到 {args.region!r}')
-        x, y, w, h = parts
-        if stream_w and stream_h:
-            if w <= 0 or h <= 0 or x < 0 or y < 0 or x + w > stream_w or y + h > stream_h:
-                fail(5, f"region {x},{y},{w},{h} 超出采集范围 {stream_w}x{stream_h}（坐标就是流坐标）")
-        elif x < 0 or y < 0 or w <= 0 or h <= 0:
-            fail(5, f"region {x},{y},{w},{h} 不合法（宽高要正数、坐标不能为负）")
-        region = (x, y, w, h)
+        region = tuple(parts)
 
     # ── 可热更新的参数：update 命令改这些，**不重开 portal 会话** ──────────
-    # 会话（授权、PipeWire 节点、fd）是贵且脆的那部分；换 region/清晰度只是换个
+    # 会话（授权和 PipeWire 节点）是贵且脆的那部分；换 region/清晰度只是换个
     # gst 管线，gst 起停 ~1 秒，比重新握手安全得多。
     params = {
         "width": args.width, "height": args.height, "fps": args.fps,
@@ -350,9 +354,6 @@ def main():
     CUR = {"gst": None}
 
     STOP = {"flag": False}
-    # 当前 portal 会话（stdin EOF / 父进程消失时要**主动 Close** —— 不关的话
-    # GNOME 的 portal 会把会话留在表里，后面的 CreateSession 就不返回了）
-    LIVE = {"portal": p, "session": session}
 
     def read_stdin():
         """宿主发来的 update；stdin EOF = 父进程没了 → 收工。"""
@@ -382,18 +383,10 @@ def main():
                         pass
         except (OSError, ValueError):
             pass
-        # 父进程没了：不能直接 os._exit —— 那会把 portal 会话丢在表里（实测反复几次后
-        # GNOME 的 CreateSession 就不返回了）。先尽力关会话，再退。
-        STOP["flag"] = True
-        try:
-            close_session(LIVE["portal"], LIVE["session"])
-        except Exception:
-            pass
-        os._exit(0)
+        # 让主线程回收 Gst，再由 finally 关闭 Portal 会话。
+        on_signal()
 
-    threading.Thread(target=read_stdin, daemon=True).start()
-
-    def build_pipeline(p_now):
+    def build_pipeline(p_now, pw_fd):
         width, height = int(p_now["width"]), int(p_now["height"])
         fps = int(p_now["fps"])
         reg = p_now.get("region")
@@ -402,22 +395,23 @@ def main():
         lw, lh = int(p_now.get("logical_width") or 0), int(p_now.get("logical_height") or 0)
         keepalive = max(20, int(p_now.get("keepalive") or 250))
 
-        # region 的 x,y,w,h 是**采集流坐标**（portal Start 报的 size），直接裁原始流：
-        # 实测 125% 时流 2048×1280 对应物理 2560×1600（×1.25），150% 时 1707×1067（×1.5），
-        # 比例不保证整数 —— 换算在取框窗那侧做（pick_region.py: scale_rect），这里只吃流坐标。
+        # 先把原始缓冲缩到取框使用的 Portal 坐标系。例如 125% 下，2560×1600 对应 2048×1280。
         crop = ""
-        if reg and stream_w and stream_h:
-            x, y, w, h = [int(v) for v in reg]
-            crop = (f"videocrop left={x} right={stream_w - x - w} "
+        if reg:
+            x, y, w, h = reg
+            if not stream_w or not stream_h:
+                fail(5, "当前 Portal 流没有提供尺寸，无法按区域裁剪")
+            if min(x, y) < 0 or min(w, h) <= 0 or x + w > stream_w or y + h > stream_h:
+                fail(5, f"region {x},{y},{w},{h} 超出采集范围 {stream_w}x{stream_h}")
+            crop = (f"videoscale ! video/x-raw,width={stream_w},height={stream_h} ! "
+                    f"videocrop left={x} right={stream_w - x - w} "
                     f"top={y} bottom={stream_h - y - h} ! ")
         elif edge > 0 and lw > 0 and lh > 0:
             crop = (f"videoscale add-borders=true ! "
                     f"video/x-raw,width={lw},height={lh} ! "
                     f"videocrop left={edge} right={edge} "
                     f"top={top_band} bottom={edge} ! ")
-        src_opts = (f"path={node}"
-                    + (f" fd={pw_fd}" if pw_fd is not None else "")
-                    + f" keepalive-time={keepalive}")
+        src_opts = f"{target} fd={pw_fd} keepalive-time={keepalive}"
         return (
             f"pipewiresrc {src_opts} ! "
             f"videorate ! video/x-raw,framerate={fps}/1 ! "
@@ -441,10 +435,11 @@ def main():
 
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, on_signal)
+    threading.Thread(target=read_stdin, daemon=True).start()
 
     out = sys.stdout.buffer
     first = True
-    while True:
+    while not STOP["flag"]:
         with CTRL["lock"]:
             p_now = dict(params)
             CTRL["restart"] = False
@@ -454,13 +449,20 @@ def main():
         # 按紧凑大小切帧会让每一行错位累积 —— 画面是**斜切**的，不是旋转。
         # 所以：从 gst 按 stride 读，**剥掉 padding** 再按紧凑大小写给宿主。
         row_bytes, stride, frame_bytes, frame_raw = frame_layout(width, height)
-        pipeline = build_pipeline(p_now)
-        log(f"[gst] {pipeline}")
-        gst = subprocess.Popen(
-            ["gst-launch-1.0", "-q"] + pipeline.split(),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            **(dict(pass_fds=(pw_fd,)) if pw_fd is not None else {}),
-        )
+        # 每个 Gst 进程使用独立的 PipeWire 连接，热切换仍复用同一个 Portal 会话。
+        pw_fd = p.open_pipewire_remote(session)
+        try:
+            pipeline = build_pipeline(p_now, pw_fd)
+            log(f"[gst] {pipeline}")
+            gst = subprocess.Popen(
+                ["gst-launch-1.0", "-q"] + pipeline.split(),
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                pass_fds=(pw_fd,),
+            )
+        except FileNotFoundError:
+            fail(1, "找不到 gst-launch-1.0（需要 GStreamer 工具）")
+        finally:
+            os.close(pw_fd)
         CUR["gst"] = gst
         print(json.dumps({
             "ready": first, "resized": not first,
@@ -472,7 +474,10 @@ def main():
         }), file=sys.stderr, flush=True)
         first = False
 
-        pending = b""
+        raw = memoryview(bytearray(frame_raw))
+        filled = 0
+        gst_errors = b""
+        readable = [gst.stdout, gst.stderr]
         restart_ip = False
         while True:
             if STOP["flag"]:
@@ -485,41 +490,41 @@ def main():
                     pass
                 break
             try:
-                ready, _, _ = select.select([gst.stdout], [], [], 0.2)
+                ready, _, _ = select.select(readable, [], [], 0.2)
             except (OSError, ValueError):
                 break
-            if not ready:
+            if gst.stderr in ready:
+                chunk = os.read(gst.stderr.fileno(), 4096)
+                if chunk:
+                    gst_errors = (gst_errors + chunk)[-2000:]
+                else:
+                    readable.remove(gst.stderr)
+            if gst.stdout not in ready:
                 continue
-            chunk = os.read(gst.stdout.fileno(), 1 << 16)
-            if not chunk:
+            count = os.readv(gst.stdout.fileno(), [raw[filled:]])
+            if not count:
                 break
-            pending += chunk
-            # **整帧写出**，并且每帧带 4 字节长度头。
-            # 长度头是给"尺寸会变"用的：换清晰度/region 时帧长变了，宿主靠它切帧，
-            # 不需要再去追"我上次告诉它多大的"这种状态（异步管道里对齐不可靠）。
+            filled += count
+            if filled != frame_raw:
+                continue
+            # 长度随热切换变化，stdout 的帧边界独立于 stderr 的握手数据。
             try:
-                while len(pending) >= frame_raw:
-                    raw = pending[:frame_raw]
-                    pending = pending[frame_raw:]
-                    frame = strip_padding(raw, row_bytes, stride, height)
-                    out.write(struct.pack(">I", frame_bytes))
-                    out.write(frame)
+                out.write(struct.pack(">I", frame_bytes))
+                out.write(strip_padding(raw, row_bytes, stride, height))
                 out.flush()
             except BrokenPipeError:
-                # 父进程不读了（被 kill 或 stop），安静收工
-                try:
-                    gst.terminate()
-                except Exception:
-                    pass
-                sys.exit(0)
+                on_signal()
+                break
+            filled = 0
 
+        if STOP["flag"]:
+            gst.terminate()
         try:
-            gst.wait(timeout=5)
-        except Exception:
-            try:
-                gst.kill()
-            except Exception:
-                pass
+            gst.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            gst.kill()
+            gst.wait()
+        CUR["gst"] = None
         # gst 被 stdin 线程 terminate 时，主循环多半是从 "stdout EOF" 出去的，
         # 那时 restart_ip 还是 False —— 再看一眼 CTRL，别把热切换误判成"流断了"。
         if not restart_ip and CTRL["restart"]:
@@ -529,13 +534,11 @@ def main():
         if restart_ip:
             continue
         # gst 自己退出（不是我们叫停的）—— 流断了
-        err = (gst.stderr.read() or b"").decode("utf-8", "replace").strip()
+        err = (gst_errors + gst.stderr.read()).decode("utf-8", "replace").strip()
         if err:
             log(f"[gst] {err[-800:]}")
         fail(3, f"gst 流中断（exit {gst.returncode}）")
 
-    close_session(p, session)
-    sys.exit(0)
 
 
 if __name__ == "__main__":
