@@ -246,7 +246,7 @@ Wayland 下 ffmpeg 没有正路（`x11grab` 抓的是 XWayland 根窗口，里�
 
 ```
 portal 握手（一次授权，restore_token 存 ~/.dsh/see-now/portal-token.json）
-  → PipeWire 节点（GNOME 上还要 OpenPipeWireRemote 拿 fd，节点在 portal 私有实例里）
+  → OpenPipeWireRemote 取得连接（优先用节点 serial 定位，旧版用节点 ID）
   → gst：pipewiresrc → videorate → videoconvert → [videocrop] → videoscale → rgb24
 ```
 
@@ -255,7 +255,7 @@ portal 握手（一次授权，restore_token 存 ~/.dsh/see-now/portal-token.jso
 | 组件 | Arch | Ubuntu 24.04 | 缺了会怎样 |
 |---|---|---|---|
 | `python3-gi`（Gio） | `python-gobject` | `python3-gi` | **采集起不来**：直接报错并给出对应发行版的装包命令 |
-| GStreamer 基础插件<br>（`videorate` / `videoconvert` / `videoscale` / `videocrop` / `fdsink`） | `gstreamer` | `gstreamer1.0-tools` + `gstreamer1.0-plugins-base` | 同上 |
+| GStreamer 基础插件<br>（`videorate` / `videoconvert` / `videoscale` / `videocrop` / `fdsink`） | `gstreamer` + `gst-plugins-base-libs` + `gst-plugins-good` | `gstreamer1.0-tools` + `gstreamer1.0-plugins-base` + `gstreamer1.0-plugins-good` | 同上 |
 | `pipewiresrc` | `gst-plugin-pipewire` | `gstreamer1.0-pipewire` | 同上 |
 | **PySide6**（只用于指示框） | `pyside6` 或 venv | 没有发行版包 → venv + `DSH_SEE_PYTHON` | **采集照旧**，只是没有光晕和顶部状态条（`SEE_NOW_INDICATOR=0` 等价） |
 | tkinter + Pillow + mss + numpy（只用于悬浮窗，上游 `window.py`） | `tk` `python-pillow` `python-mss` `python-numpy` | `python3-tk` `python3-pil` `python3-mss` `python3-numpy` | **采集照旧**，窗打不开；Wayland 下建议设置里选 `frost`/`solid`（这两档不抓屏） |
@@ -270,9 +270,9 @@ PySide6 装进 venv 之后，用 `DSH_SEE_PYTHON=~/.venvs/pyside/bin/python` 指
 
 - **静止画面**：Mutter/KWin 只在有 damage 时发帧，所以 gst 加了 `keepalive-time=250`
   （每 250ms 重发最后一帧），否则桌面不动时一帧都不来。
-- **`region`**：坐标是**采集流的坐标系**（`status` 里的「采集流 W×H」）。取框窗拿到的是
-  Tk 的**物理像素**，两者比例不保证整数（实测 100% → ×1.0、125% → ×1.25、150% → ×1.5），
-  所以按 x/y 各自换算、再夹回流范围内。
+- 在 Linux 上取框时，先用 `see_now({action:"start", source:"screen"})` 选好显示器，再调用
+  `see_now({action:"region"})` 框选。取框使用本次 Portal 会话的尺寸（见 `status`），并在
+  100%、125% 或 150% 等缩放下将两个端点换算到流坐标。多屏布局下可直接传入共享流的区域坐标。
 - **听声音（Linux）**：Windows 那条 WASAPI 回环用不了，改抓 **PulseAudio/PipeWire 的 monitor 源**
   （`ffmpeg -f pulse -i <默认输出>.monitor`，`pactl` 用来找默认输出）。所以 Linux 上只需要
   `numpy` + `ffmpeg`（`pactl` 来自 `pulseaudio-utils`；没有它时找默认输出的那段会报错），

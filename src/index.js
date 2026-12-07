@@ -1714,7 +1714,22 @@ async function registerAll(ctx) {
             meta: { ok: true, region: null },
           };
         }
-        const r = await pickRegion({ log });
+        const linux = process.platform === 'linux';
+        const active = linux ? runner.status() : null;
+        const stream = active?.running && active.source?.engine === 'portal' ? active.stream : null;
+        if (linux && (!stream?.width || !stream?.height)) {
+          return {
+            text: '请先调用 `see_now({action:"start", source:"screen"})`，选好显示器后再框选区域。',
+            meta: { ok: false, reason: 'no-active-screen-stream' },
+          };
+        }
+        if (stream?.position?.some(value => value !== 0)) {
+          return {
+            text: '当前共享的显示器和取框窗口起点不同。请共享位于桌面原点的显示器，或直接传入该流的区域坐标。',
+            meta: { ok: false, reason: 'picker-screen-mismatch' },
+          };
+        }
+        const r = await pickRegion({ log, stream });
         if (!r.ok) {
           const why = {
             cancelled: '用户取消了框选（Esc / 右键），什么都没改。',
@@ -1727,15 +1742,15 @@ async function registerAll(ctx) {
         }
         const t = regionText(r.region);
         lastRegionKey = t;
-        pendingModeNote = `用户刚框好一块：**${t}**（屏幕物理像素）。现在只看这一块。`;
+        const coordinates = linux ? '采集流坐标' : '屏幕物理像素';
+        pendingModeNote = `用户刚框好一块：**${t}**（${coordinates}）。下一次 watch 只看这一块。`;
         log(`区域已选：${t}`);
         return {
-          text: `框好了：**${t}**（${r.region.w}×${r.region.h}，屏幕物理像素）。\n`
+          text: `框好了：**${t}**（${r.region.w}×${r.region.h}，${coordinates}）。\n`
             + '从现在起 `watch` 默认只抓这块，不用再传 `region`。\n\n'
-            + '三条你要知道的（也是该告诉用户的）：\n'
             + '- 抓的是**屏幕上正在显示的像素**：这块被别的窗口挡住，你看到的就是挡住它的那个窗口。\n'
             + '- 没接 OBS，抓不到后台窗口、最小化的窗口。\n'
-            + '- 只在主屏有效；框到主屏外面会被拒绝（gdigrab 不接受负偏移）。\n'
+            + (linux ? '' : '- 只在主屏有效；框到主屏外面会被拒绝（gdigrab 不接受负偏移）。\n')
             + '换一块：再调一次 `see_now({action:"region"})`；不要了：`see_now({action:"region", region:"off"})`。',
           meta: { ok: true, region: r.region },
         };

@@ -40,8 +40,6 @@ def _dpi_aware() -> None:
 
 _dpi_aware()
 
-import tkinter as tk  # noqa: E402  —— 必须在 _dpi_aware() 之后
-
 MIN_SIDE = 24          # 小于这个边长当作误触，不确认
 
 
@@ -72,16 +70,19 @@ def scale_rect(rect, screen, stream):
         return rect
     x, y, w, h = rect
     sx, sy = tw / sw, th / sh
-    return (
-        max(0, min(tw - 1, round(x * sx))),
-        max(0, min(th - 1, round(y * sy))),
-        max(1, min(tw, round(w * sx))),
-        max(1, min(th, round(h * sy))),
-    )
+    left = max(0, min(tw - 1, round(x * sx)))
+    top = max(0, min(th - 1, round(y * sy)))
+    right = max(left + 1, min(tw, round((x + w) * sx)))
+    bottom = max(top + 1, min(th, round((y + h) * sy)))
+    return left, top, right - left, bottom - top
+
+
 ACCENT = "#4da3ff"
 
 
 def main() -> int:
+    import tkinter as tk
+
     stream_wh = None
     if "--stream-width" in sys.argv and "--stream-height" in sys.argv:
         try:
@@ -93,6 +94,13 @@ def main() -> int:
     root = tk.Tk()
     root.withdraw()
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    if stream_wh:
+        tw, th = stream_wh
+        # 若两边的宽高比不同，Tk 可能拿到整个虚拟桌面，而 Portal 只共享了一块屏。
+        if abs(th - sh * tw / sw) > 2:
+            root.destroy()
+            print("取框窗口与共享显示器的尺寸不匹配。请先共享可取框的显示器。", file=sys.stderr)
+            return 1
 
     win = tk.Toplevel(root)
     win.overrideredirect(True)

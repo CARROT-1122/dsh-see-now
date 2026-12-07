@@ -45,4 +45,10 @@ test('用户拒绝授权 / 取消仍然是 permission-denied', () => {
 
 test('其余情况落到 capture-failed', () => {
   assert.equal(classify(3, 'stream ended'), 'capture-failed');
+  assert.equal(classify(3, 'pipewiresrc0: target not found'), 'capture-failed');
+  assert.equal(classify(3, 'no element \"videocrop\"'), 'dependency-missing');
+  assert.equal(classify(4, 'SelectSources 被拒绝（Response code=2）'), 'handshake-failed');
+  assert.equal(classify(5, 'region 超出采集范围'), 'invalid-region');
+  assert.equal(classify(6, 'ScreenCast.version 不可用'), 'portal-unavailable');
+  assert.equal(classify(8, '等待 Portal 选屏超时'), 'selection-timeout');
 });

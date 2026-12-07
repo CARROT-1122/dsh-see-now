@@ -23,7 +23,6 @@ import { startIndicator, stopIndicator, indicatorState } from './indicator.js';
 import { createPipeline } from './pipeline.js';
 import { cellSize } from './layout.js';
 import { chatWatcherShared, enterChatWait } from './chat.js';
-import { saveStreamSize } from './region.js';
 import { noteInterjected } from './interject.js';
 import { openWindow, pidStamp, windowAlive, setWindowHidden, sendWindowState } from './window.js';
 import { createListener } from './listen.js';
@@ -829,12 +828,9 @@ export function createRunner({
             portalStream = {
               width: info.stream_width || null,
               height: info.stream_height || null,
+              position: info.stream_position ?? null,
               region: info.region ?? null,
             };
-            // 落盘给取框窗用：它要知道流坐标和 Tk 屏幕坐标的比例
-            if (portalStream.width && portalStream.height) {
-              saveStreamSize({ width: portalStream.width, height: portalStream.height });
-            }
           },
           onFrame,
           onStderr,
